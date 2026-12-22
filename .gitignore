@@ -1,0 +1,37 @@
+# Secrets & local env
+api-keys.json
+.env
+.env.*
+!.env.example
+!.env.team.example
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Track 2 runtime outputs
+kit/jobs/
+jobs/
+kit/batch_*.zip
+batch_*.zip
+
+# Jupyter
+.ipynb_checkpoints/
+
+# OS / Editors
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp

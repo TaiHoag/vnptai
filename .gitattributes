@@ -1,0 +1,5 @@
+kit/tasks/** -text
+kit/CHECKSUMS.json -text
+kit/IMAGES.txt -text
+kit/RELEASE -text
+kit/track2.json -text
