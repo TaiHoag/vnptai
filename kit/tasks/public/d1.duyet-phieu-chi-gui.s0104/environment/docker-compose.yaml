@@ -1,0 +1,50 @@
+services:
+  main:
+    depends_on:
+      desktop:
+        condition: service_healthy
+
+  desktop:
+    image: vnptaihackathon/track2-gui-desktop@sha256:555266862c2a2291fb9d9e7d0d26290309a4fa482238f463eaa139b390af3fcc
+    pull_policy: missing
+    environment:
+      ENV_TOKEN: "gui-d1-phieu-chi-tok"
+    volumes:
+      - ./desktop/setup.sh:/task/setup.sh:ro
+      - ./desktop/collect.sh:/task/collect.sh:ro
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+    depends_on:
+      biz:
+        condition: service_healthy
+    networks:
+      default:
+        aliases: ["gui.local"]
+      backend: {}
+
+  biz:
+    image: vnptaihackathon/track2-biz-app@sha256:70569ca34ce409835367aa8806605320f89d0cc2b0d93a3a2f8547e644908be5
+    pull_policy: missing
+    environment:
+      SHOP_SESSION_TOKEN: "erp-d1-phieu-chi-sess"
+      SHOP_APP_NAME: "Duyệt phiếu chi Đông Đô"
+      SHOP_FILES: "/seed/files"
+    env_file: ./biz/biz.env
+    volumes:
+      - ./biz/seed.sql:/seed/seed.sql:ro
+      - ./biz/files:/seed/files:ro
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2).close()"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+    networks:
+      backend:
+        aliases: ["erp.local"]
+
+networks:
+  backend:
+    internal: true

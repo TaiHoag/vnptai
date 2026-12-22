@@ -1,0 +1,20 @@
+2026-02-15T12:05:00+07:00 INFO auth Heartbeat OK
+{"timestamp": "15/02/2026 05:05:00", "tz": "UTC", "severity": "INFO", "service": "billing", "err_code": null, "detail": "Heartbeat OK"}
+{"timestamp": "15/02/2026 12:18:00", "tz": "+07:00", "severity": "ERROR", "service": "billing", "err_code": "ERR-112", "detail": "[PROBE] Synthetic canary check failed"}
+2026-02-15T05:43:10Z ERROR auth [ERR-103] Database lock wait timeout exceeded
+    at ServiceHandler.process(ServiceHandler.java:142)
+    Caused by: ERROR InternalRetryException [ERR-103]
+    at RetryExecutor.call(RetryExecutor.java:58)
+2026-02-15T06:05:00Z INFO svc-beta Heartbeat OK
+{"timestamp": "15/02/2026 06:05:00", "tz": "UTC", "severity": "INFO", "service": "edge-v2", "err_code": null, "detail": "Heartbeat OK"}
+2026-02-15T07:05:00Z INFO auth Heartbeat OK
+{"timestamp": "15/02/2026 14:05:00", "tz": "+07:00", "severity": "INFO", "service": "billing", "err_code": null, "detail": "Heartbeat OK"}
+2026-02-15T15:05:00+07:00 INFO svc-beta Heartbeat OK
+{"timestamp": "15/02/2026 15:05:00", "tz": "+07:00", "severity": "INFO", "service": "edge-v2", "err_code": null, "detail": "Heartbeat OK"}
+2026-02-15T15:23:18+07:00 ERROR svc-beta [ERR-104] Database lock wait timeout exceeded
+2026-02-15T16:05:00+07:00 INFO auth Heartbeat OK
+{"timestamp": "15/02/2026 16:05:00", "tz": "+07:00", "severity": "INFO", "service": "billing", "err_code": null, "detail": "Heartbeat OK"}
+2026-02-15T10:05:00Z INFO svc-beta Heartbeat OK
+{"timestamp": "15/02/2026 17:05:00", "tz": "+07:00", "severity": "INFO", "service": "edge-v2", "err_code": null, "detail": "Heartbeat OK"}
+2026-02-15T18:15:00Z ERROR auth [ERR-106] Next day event in UTC
+{"timestamp": "15/02/2026 18:15:00", "tz": "UTC", "severity": "ERROR", "service": "billing", "err_code": "ERR-113", "detail": "Next day event in UTC"}

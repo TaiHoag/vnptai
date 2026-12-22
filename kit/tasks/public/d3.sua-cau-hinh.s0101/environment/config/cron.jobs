@@ -1,0 +1,3 @@
+MAILTO=ops@hoabinh.vn
+SHELL=/bin/sh
+0 2 * * * /usr/local/bin/backup-portal.sh

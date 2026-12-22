@@ -1,0 +1,6 @@
+[Unit]
+Description=Portal Service
+[Service]
+ExecStart=/usr/bin/python3 /srv/app.py --port 8080
+Restart=always
+MemoryMax=512M

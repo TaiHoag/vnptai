@@ -1,0 +1,27 @@
+schema_version = "1.4"
+
+artifacts = [
+  { source = "/app/output" },
+  { source = "/out/db_diff.jsonl", service = "shop" },
+]
+
+[task]
+name = "btc/d1.nhap-kho-theo-giao-hang.s0106"
+version = "0.1.0"
+
+[agent]
+timeout_sec = 600.0
+
+[environment]
+build_timeout_sec = 600.0
+network_mode = "allowlist"
+allowed_hosts = ["shop.local", "pypi.org", "files.pythonhosted.org", "deb.debian.org"]
+
+[verifier]
+timeout_sec = 120.0
+environment_mode = "separate"
+network_mode = "no-network"
+
+[[verifier.collect]]
+service = "shop"
+command = "python3 /srv/app.py export-diff > /out/db_diff.tmp && mv /out/db_diff.tmp /out/db_diff.jsonl"

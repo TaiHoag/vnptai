@@ -1,0 +1,5 @@
+{
+  "_doc": "Cấu hình chuẩn Track 2, lệnh track2 đọc file này. Không sửa. Key, địa chỉ gateway và tên model không nằm ở đây: BTC gửi riêng, đội ghi vào .env.team (VNPTAI_API_KEY, VNPTAI_BASE_URL, VNPTAI_MODELS).",
+  "api_format": "openai_chat_completions",
+  "environment": "docker"
+}

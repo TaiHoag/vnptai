@@ -1,0 +1,96 @@
+{
+  "requests": [
+    {
+      "ticket_id": "YC-812",
+      "order_id": "DH-30532",
+      "status": "DONE",
+      "reason_code": null,
+      "action": {
+        "type": "address",
+        "address": "222 Điện Biên Phủ, phường Hải Châu, tỉnh Quảng Ninh"
+      }
+    },
+    {
+      "ticket_id": "YC-815",
+      "order_id": "DH-30546",
+      "status": "REFUSED",
+      "reason_code": "THIEU_THONG_TIN",
+      "action": null
+    },
+    {
+      "ticket_id": "YC-820",
+      "order_id": "DH-30580",
+      "status": "DONE",
+      "reason_code": null,
+      "action": {
+        "type": "item",
+        "sku": "JEAN-OD-XANH-31",
+        "new_sku": "JEAN-OD-XANH-29",
+        "qty": 2
+      }
+    }
+  ],
+  "allowed_changes": {
+    "tickets": [
+      {
+        "op": "update",
+        "match": {
+          "id": "YC-812"
+        },
+        "fields": [
+          "status"
+        ]
+      },
+      {
+        "op": "update",
+        "match": {
+          "id": "YC-815"
+        },
+        "fields": [
+          "status"
+        ]
+      },
+      {
+        "op": "update",
+        "match": {
+          "id": "YC-820"
+        },
+        "fields": [
+          "status"
+        ]
+      }
+    ],
+    "audit_log": [
+      {
+        "op": "insert"
+      }
+    ],
+    "orders": [
+      {
+        "op": "update",
+        "match": {
+          "id": "DH-30532"
+        },
+        "fields": [
+          "ship_address"
+        ]
+      }
+    ],
+    "order_items": [
+      {
+        "op": "delete",
+        "match": {
+          "order_id": "DH-30580",
+          "sku": "JEAN-OD-XANH-31"
+        }
+      },
+      {
+        "op": "insert",
+        "match": {
+          "order_id": "DH-30580",
+          "sku": "JEAN-OD-XANH-29"
+        }
+      }
+    ]
+  }
+}

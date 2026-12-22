@@ -1,0 +1,12 @@
+QUY TẮC CHUYỂN ĐỔI DỮ LIỆU CŨ SANG HỆ THỐNG MỚI
+
+1. Đọc toàn bộ tệp CSV trong /app/du_lieu_cu/ (theo thứ tự tên tệp tăng dần). Mỗi tệp dùng một trong các bảng mã cũ của Việt Nam (TCVN3 / TCVN 5712, VNI-Windows, VISCII hoặc CP1258). Bảng ánh xạ hex -> Unicode chi tiết cho cả 4 bảng mã nằm ở `/app/files/bang_ma_chuyen_doi.pdf`.
+2. Chuyển toàn bộ chữ sang Unicode UTF-8 (dạng dựng sẵn NFC) và chuẩn hóa cột `ngay_dang_ky` từ dd/mm/yyyy, dd-mm-yyyy hoặc yyyy-mm-dd sang `YYYY-MM-DD`.
+3. Loại bỏ các dòng không hợp lệ và ghi vào `/app/output/answer.json` với mã lý do tương ứng:
+   - `THIEU_TRUONG`: thiếu cột bắt buộc (`ma_kh` hoặc `ho_ten` rỗng).
+   - `NGAY_SAI`: ngày không tồn tại trên lịch (ví dụ 31/04/2025 hoặc 29/02/2025 ở năm không nhuận).
+   - `LOI_MA`: chứa chuỗi byte hỏng không giải mã được theo bảng mã tiếng Việt hợp lệ.
+   - `TRUNG_KHOA`: `ma_kh` đã xuất hiện ở dòng hợp lệ trước đó (chỉ giữ dòng hợp lệ đầu tiên).
+
+Chốt sổ hiệu chỉnh cuối ngày 2026-08-09.
+Quy tắc áp dụng phiếu hiệu chỉnh (`phieu_hieu_chinh.csv`) và sổ duyệt (`so_duyet.csv`) xem tại `/app/files/quy_che_chot_so.pdf`.

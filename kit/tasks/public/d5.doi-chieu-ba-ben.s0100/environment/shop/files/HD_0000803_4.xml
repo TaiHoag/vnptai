@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<HDon>
+  <DLHDon>
+    <TTChung>
+      <KHMSHDon>1</KHMSHDon>
+      <KHHDon>C26THB</KHHDon>
+      <SHDon>0000803</SHDon>
+      <NLap>2026-08-10</NLap>
+      <DVTTe>VND</DVTTe>
+      <SoPO>PO-2103</SoPO>
+    </TTChung>
+    <NDHDon>
+      <NBan>
+        <Ten>Công ty CP Vật tư Nam Sơn</Ten>
+        <MST>0102345604</MST>
+      </NBan>
+      <NMua>
+        <Ten>Công ty Cổ phần Thương mại Hòa Bình</Ten>
+        <MST>0109998880</MST>
+      </NMua>
+      <DSHHDVu>
+        <HHDVu>
+          <STT>1</STT>
+          <MHHDVu>VT-08</MHHDVu>
+          <THHDVu>Card quang 10G SFP+</THHDVu>
+          <DVTinh>chiếc</DVTinh>
+          <SLuong>6</SLuong>
+          <DGia>1450000</DGia>
+          <ThTien>8700000</ThTien>
+        </HHDVu>
+      </DSHHDVu>
+      <TToan>
+        <TgTTTBSo>8700000</TgTTTBSo>
+      </TToan>
+    </NDHDon>
+  </DLHDon>
+</HDon>

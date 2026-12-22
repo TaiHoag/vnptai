@@ -1,0 +1,4 @@
+Dự án Triển khai cổng thanh toán mới (DA-203) - Tài liệu thuộc nhóm Biên bản rà soát.
+Bản thảo máy trạm khởi tạo ngày 13/06/2025; người phụ trách Hoàng Tuấn Anh (v2).
+Văn bản được lãnh đạo ký phê duyệt chính thức ngày 16 tháng 06 năm 2025 (Ngày phê duyệt cuối: ngày 16 tháng 06 năm 2025).
+Trạng thái kiểm soát: Đã hoàn tất rà soát, đủ điều kiện đưa vào kho sắp xếp

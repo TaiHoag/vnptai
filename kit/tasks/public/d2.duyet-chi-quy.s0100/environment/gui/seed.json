@@ -1,0 +1,101 @@
+{
+ "module": "quy",
+ "rows": {
+  "tham_so": [
+   {
+    "khoa": "han_muc",
+    "gia_tri": "15000000"
+   },
+   {
+    "khoa": "so_du_dau_ky",
+    "gia_tri": "28000000"
+   },
+   {
+    "khoa": "don_vi",
+    "gia_tri": "\"Công ty TNHH MTV Thương mại Hùng Cường\""
+   },
+   {
+    "khoa": "tuan",
+    "gia_tri": "\"45/2026\""
+   },
+   {
+    "khoa": "thu_tu_cot",
+    "gia_tri": "\"so_phieu,nguoi,phong,ngay,so_tien,trang_thai\""
+   },
+   {
+    "khoa": "vi_tri_nut",
+    "gia_tri": "\"phai\""
+   },
+   {
+    "khoa": "nhan_nut",
+    "gia_tri": "\"dong_nghia\""
+   },
+   {
+    "khoa": "cua_so",
+    "gia_tri": "\"1180x760\""
+   }
+  ],
+  "phieu_chi": [
+   {
+    "id": 1,
+    "so_phieu": "PC2312-01",
+    "ngay": "26/10/2026",
+    "nguoi": "Hoàng Hồng Hạnh",
+    "phong": "Kinh doanh",
+    "muc_dich": "Mua văn phòng phẩm",
+    "so_tien": 2540000,
+    "chung_tu": "",
+    "da_huy": 0,
+    "thu_tu": 1
+   },
+   {
+    "id": 2,
+    "so_phieu": "PC8211-02",
+    "ngay": "02/11/2026",
+    "nguoi": "Vũ Hồng Nhi",
+    "phong": "Chăm sóc khách hàng",
+    "muc_dich": "Mua văn phòng phẩm",
+    "so_tien": 15000000,
+    "chung_tu": "Phiếu giao hàng số 0009637",
+    "da_huy": 0,
+    "thu_tu": 2
+   },
+   {
+    "id": 3,
+    "so_phieu": "PC5939-03",
+    "ngay": "03/11/2026",
+    "nguoi": "Võ Kim Hương",
+    "phong": "Hành chính",
+    "muc_dich": "Tạm ứng công tác",
+    "so_tien": 17000000,
+    "chung_tu": "Phiếu giao hàng số 0000486",
+    "da_huy": 0,
+    "thu_tu": 3
+   },
+   {
+    "id": 4,
+    "so_phieu": "PC8949-04",
+    "ngay": "03/11/2026",
+    "nguoi": "Dương Mỹ Oanh",
+    "phong": "Bảo trì",
+    "muc_dich": "Mua nước uống",
+    "so_tien": 6070000,
+    "chung_tu": "Biên lai số 0002366",
+    "da_huy": 0,
+    "thu_tu": 4
+   },
+   {
+    "id": 5,
+    "so_phieu": "PC1238-05",
+    "ngay": "06/11/2026",
+    "nguoi": "Phạm Thị Chi",
+    "phong": "Marketing",
+    "muc_dich": "Mua thiết bị nhỏ",
+    "so_tien": 12700000,
+    "chung_tu": "",
+    "da_huy": 0,
+    "thu_tu": 5
+   }
+  ]
+ }
+}

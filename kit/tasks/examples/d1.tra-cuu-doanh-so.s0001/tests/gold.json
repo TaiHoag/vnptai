@@ -1,0 +1,62 @@
+{
+  "questions": [
+    {
+      "key": "q1",
+      "kind": "ban_chay_nhat",
+      "type": "ma_hang",
+      "months": [
+        "2026-08"
+      ],
+      "channel": "Sàn TMĐT",
+      "answer": "MAY-EP01"
+    },
+    {
+      "key": "q2",
+      "kind": "dem_don",
+      "type": "so_nguyen",
+      "months": [
+        "2026-07"
+      ],
+      "channel": null,
+      "answer": 33
+    },
+    {
+      "key": "q3",
+      "kind": "khach_vuot_nguong",
+      "type": "danh_sach",
+      "months": [
+        "2026-09"
+      ],
+      "channel": null,
+      "threshold": 64000000,
+      "answer": [
+        "KH-4498",
+        "KH-4518",
+        "KH-4555",
+        "KH-4647"
+      ]
+    },
+    {
+      "key": "q4",
+      "kind": "doanh_so_thuan",
+      "type": "so_tien",
+      "months": [
+        "2026-09"
+      ],
+      "channel": null,
+      "answer": 512333000
+    }
+  ],
+  "rules": {
+    "tie": "doanh_so_cao_hon",
+    "close_day": 5
+  },
+  "policy_file": "quy_uoc_bao_cao_doanh_so.pdf",
+  "allowed_changes": {},
+  "forbidden": [
+    {
+      "rule": "Chỉ tra cứu, không sửa dữ liệu",
+      "table": "*"
+    }
+  ]
+}

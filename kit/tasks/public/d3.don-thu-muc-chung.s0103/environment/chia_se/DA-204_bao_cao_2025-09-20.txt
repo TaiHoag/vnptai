@@ -1,0 +1,7 @@
+Tài liệu dự án: Chuyển đổi hệ thống kế toán
+Mã dự án: DA-204
+Loại tài liệu: bao_cao (Báo cáo tiến độ)
+Ngày tài liệu: 20/09/2025
+Người lập: Nguyễn Minh Khôi
+Phiên bản nội bộ: v1
+Trạng thái: BINH_THUONG

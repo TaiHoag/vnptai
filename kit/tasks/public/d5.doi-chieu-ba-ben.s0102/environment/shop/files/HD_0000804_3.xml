@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<HDon>
+  <DLHDon>
+    <TTChung>
+      <KHMSHDon>1</KHMSHDon>
+      <KHHDon>C26THB</KHHDon>
+      <SHDon>0000804</SHDon>
+      <NLap>2026-04-19</NLap>
+      <DVTTe>VND</DVTTe>
+      <SoPO>PO-2102</SoPO>
+    </TTChung>
+    <NDHDon>
+      <NBan>
+        <Ten>Công ty TNHH Công nghệ Việt Phát</Ten>
+        <MST>0102345603</MST>
+      </NBan>
+      <NMua>
+        <Ten>Công ty Cổ phần Thương mại Hòa Bình</Ten>
+        <MST>0109998880</MST>
+      </NMua>
+      <DSHHDVu>
+        <HHDVu>
+          <STT>1</STT>
+          <MHHDVu>VT-01</MHHDVu>
+          <THHDVu>Bộ chuyển mạch 24 cổng</THHDVu>
+          <DVTinh>chiếc</DVTinh>
+          <SLuong>9</SLuong>
+          <DGia>4200000</DGia>
+          <ThTien>37800000</ThTien>
+        </HHDVu>
+      </DSHHDVu>
+      <TToan>
+        <TgTTTBSo>37800000</TgTTTBSo>
+      </TToan>
+    </NDHDon>
+  </DLHDon>
+</HDon>

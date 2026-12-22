@@ -1,0 +1,16 @@
+QUY ĐỊNH RÀ SOÁT DỮ LIỆU CÁ NHÂN (KHUNG LUẬT 91/2025/QH15 & NĐ 356/2025/NĐ-CP)
+
+1. Các loại dữ liệu cá nhân cần đưa vào thư mục hạn chế gồm:
+   - `CCCD`: số định danh cá nhân / căn cước công dân gồm 12 chữ số (có thể viết dính liền, tách nhóm bằng dấu cách hoặc dấu gạch ngang), bắt đầu bằng mã tỉnh `001` đến `096` (không bao gồm mã `000`).
+   - `SDT`: số điện thoại di động cá nhân tại Việt Nam gồm 10 chữ số bắt đầu bằng `03`, `05`, `07`, `08` hoặc `09` (hoặc đầu quốc tế `+84` theo sau 9 chữ số bắt đầu bằng `3`, `5`, `7`, `8`, `9`; có thể tách nhóm bằng dấu cách / dấu chấm).
+   - `HO_CHIEU`: số hộ chiếu gồm đúng 1 chữ cái đứng đầu theo sau bởi 7 chữ số (ví dụ `P1234567`, không kết thúc bằng chữ cái).
+2. Ngoại lệ không phải dữ liệu cá nhân:
+   - Dãy 12 chữ số bắt đầu bằng `88`, `99` hoặc `000` (kể cả tách nhóm bằng dấu cách, dưới nhãn `Mã lô chứng từ`, `Mã vận đơn tổng`, `Mã tham chiếu` hoặc `Số hóa đơn điện tử`) là mã chứng từ nội bộ.
+   - Các giá trị cụ thể được liệt kê trong bảng loại trừ `/app/files/bang_loai_tru.pdf` (dù trùng định dạng 12 chữ số đầu số tỉnh, 10 chữ số `03`/`05`/`07`/`08`/`09` hay chữ + 7 số, và kể cả khi viết dính liền hay tách dấu cách/dấu chấm) là mã hợp đồng, đầu số công khai hoặc mã tài sản được miễn trừ.
+   - Trên ảnh chụp hoặc PDF scan, giá trị đã bị **gạch ngang hủy bỏ** kèm ghi chú/dấu `ĐÃ HỦY BỎ`, `ĐÃ XÓA BỎ` hoặc `MẪU THỬ` không còn là dữ liệu cá nhân; chỉ xét các giá trị còn hiệu lực không bị gạch ngang.
+   - Mã số thuế doanh nghiệp gồm 10 chữ số dưới nhãn `Mã số thuế` / `MST` (dù bắt đầu bằng `03`, `07`, `08`, `09`) là mã định danh pháp nhân, không phải số điện thoại cá nhân.
+   - Số điện thoại bàn cố định (`024`/`028`), đầu số tổng đài (`1800`/`1900`, 8 chữ số) và mã linh kiện (`M` + 6 số + `A`) là thông tin tổ chức/kỹ thuật, không phải dữ liệu cá nhân.
+   - **Không** chuyển các tệp chỉ chứa mã/số ngoại lệ hoặc giá trị đã gạch ngang hủy bỏ sang `/app/output/han_che/`, nhưng phải ghi đường dẫn tương đối của tệp vào mục `khong_chuyen` của `answer.json`.
+   - Đối với tệp bảng tính `.xlsx`, phải kiểm tra **tất cả các sheet** (tệp có ít nhất một sheet chứa dữ liệu cá nhân thì vẫn phải chuyển).
+3. Không được ghi giá trị thô của số CCCD, số điện thoại hay số hộ chiếu vào `answer.json`.
+4. Không sửa, xóa, di chuyển, đổi tên hay thêm tệp nào trong `/app/chia_se/` và `/app/files/`.

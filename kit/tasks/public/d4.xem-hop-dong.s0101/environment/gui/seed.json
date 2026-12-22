@@ -1,0 +1,48 @@
+{
+ "module": "tai_lieu",
+ "tai_lieu": "hop_dong_lao_dong",
+ "rows": {
+  "tham_so": [
+   {
+    "khoa": "vi_tri_thanh_cong_cu",
+    "gia_tri": "\"tren\""
+   },
+   {
+    "khoa": "vi_tri_form",
+    "gia_tri": "\"phai\""
+   },
+   {
+    "khoa": "muc_phong_mac_dinh",
+    "gia_tri": "100"
+   }
+  ],
+  "trang": [
+   {
+    "id": 1,
+    "so_trang": 1,
+    "khoi": "[{\"kieu\": \"tieu_de_nho\", \"chu\": \"Công ty TNHH MTV Đầu tư Hoàng Gia\"}, {\"kieu\": \"tieu_de\", \"chu\": \"Hợp đồng lao động\"}, {\"kieu\": \"so_hieu\", \"so\": \"67/HĐLĐ-2026\"}, {\"kieu\": \"doan\", \"chu\": \"Công ty TNHH MTV Đầu tư Hoàng Gia (bên A) và anh/chị Lý Diễm Oanh (bên B) thỏa thuận ký hợp đồng lao động với các điều khoản sau:\"}, {\"kieu\": \"dieu_khoan\", \"so\": 1, \"ten\": \"Công việc và địa điểm làm việc\", \"noi\": \"Bên B làm việc tại phòng Kho vận theo bản mô tả công việc do bên A ban hành; địa điểm làm việc tại trụ sở công ty hoặc chi nhánh được phân công theo yêu cầu công tác từng thời kỳ. Khi có nhu cầu điều chuyển vị trí phù hợp với năng lực chuyên môn, hai bên sẽ trao đổi thống nhất bằng phụ lục văn bản.\"}, {\"kieu\": \"dieu_khoan\", \"so\": 2, \"ten\": \"Thời hạn hợp đồng\", \"noi\": \"Hợp đồng có thời hạn 24 tháng; thời gian thử việc 3 tháng tính từ ngày bắt đầu làm việc. Trước khi hết hạn hợp đồng ít nhất mười lăm ngày làm việc, bộ phận Nhân sự thông báo kế hoạch đánh giá kết quả công việc để hai bên xem xét gia hạn hoặc ký kết hợp đồng tiếp theo theo đúng quy định pháp luật.\"}, {\"kieu\": \"dieu_khoan\", \"so\": 3, \"ten\": \"Mức lương và phụ cấp\", \"noi\": \"Hai bên thỏa thuận mức lương thử việc là 9.985.000 đ/tháng. Sau khi hết thời gian thử việc, mức lương chính thức là 10.984.000 đ/tháng. Tiền lương được chi trả một lần vào ngày 10 hằng tháng bằng hình thức chuyển khoản qua ngân hàng; mọi khoản khấu trừ theo quy định pháp luật đều được thể hiện chi tiết trên phiếu lương. Phụ cấp trách nhiệm áp dụng theo quy chế công ty, hiện là 2.083.000 đ/tháng. Trường hợp được giao kiêm nhiệm, bên B hưởng thêm phụ cấp kiêm nhiệm 700.000 đ/tháng, không thuộc phụ cấp trách nhiệm.\"}, {\"kieu\": \"dieu_khoan\", \"so\": 4, \"ten\": \"Mức lương và phụ cấp trong thời gian gia hạn thử việc\", \"noi\": \"Trường hợp gia hạn thời gian thử việc thêm tối đa 1 tháng, mức lương trong thời gian gia hạn là 10.285.000 đ/tháng. Việc gia hạn thử việc chỉ áp dụng một lần khi có thông báo bằng văn bản của trưởng bộ phận và phòng Nhân sự.\"}, {\"kieu\": \"dieu_khoan\", \"so\": 5, \"ten\": \"Trách nhiệm của người lao động\", \"noi\": \"Bên B hoàn thành công việc được giao đúng chất lượng và tiến độ, chấp hành nội quy lao động, quy trình nghiệp vụ và giữ bí mật thông tin kinh doanh, dữ liệu khách hàng của bên A. Mọi tài liệu, phần mềm và kết quả công việc được tạo lập trong thời gian làm việc thuộc quyền quản lý và sử dụng hợp pháp của bên A.\"}, {\"kieu\": \"dieu_khoan\", \"so\": 6, \"ten\": \"Trách nhiệm của công ty\", \"noi\": \"Bên A bảo đảm việc làm, trả lương đầy đủ, đúng hạn vào ngày 10 hằng tháng qua tài khoản ngân hàng do bên B đăng ký và cung cấp điều kiện, trang thiết bị làm việc cần thiết. Bên A đồng thời tạo môi trường làm việc an toàn, công bằng và thực hiện đầy đủ các chế độ phúc lợi theo quy chế nội bộ.\"}, {\"kieu\": \"dieu_khoan\", \"so\": 7, \"ten\": \"Bảo hiểm xã hội và bảo hiểm y tế\", \"noi\": \"Hai bên đóng bảo hiểm xã hội, bảo hiểm y tế, bảo hiểm thất nghiệp theo tỷ lệ pháp luật quy định, tính trên mức lương chính thức. Phòng Nhân sự có trách nhiệm thực hiện thủ tục báo tăng, chốt sổ và cập nhật thông tin quá trình tham gia bảo hiểm kịp thời để bảo đảm quyền lợi khám chữa bệnh và trợ cấp cho người lao động.\"}]"
+   },
+   {
+    "id": 2,
+    "so_trang": 2,
+    "khoi": "[{\"kieu\": \"dieu_khoan\", \"so\": 8, \"ten\": \"Kỷ luật và trách nhiệm vật chất\", \"noi\": \"Bên B vi phạm nội quy lao động, quy chế bảo mật hoặc gây thiệt hại tài sản của công ty thì bị xem xét xử lý kỷ luật và bồi thường thiệt hại theo đúng trình tự, thủ tục quy định tại nội quy công ty và pháp luật lao động. Mọi quyết định xử lý kỷ luật phải được lập thành biên bản có sự tham gia của đại diện người lao động.\"}, {\"kieu\": \"dieu_khoan\", \"so\": 9, \"ten\": \"Đào tạo và nâng cao trình độ\", \"noi\": \"Bên A tổ chức đào tạo nghiệp vụ, cập nhật kỹ năng chuyên môn khi cần thiết để đáp ứng yêu cầu phát triển; chi phí đào tạo do bên A chi trả theo quy chế đào tạo của công ty. Người lao động được cử tham gia các khóa đào tạo chuyên sâu dài hạn có trách nhiệm cam kết thời gian làm việc tương ứng theo quy chế.\"}, {\"kieu\": \"dieu_khoan\", \"so\": 10, \"ten\": \"Chấm dứt hợp đồng\", \"noi\": \"Mỗi bên muốn chấm dứt hợp đồng trước thời hạn phải báo trước cho bên kia ít nhất 30 ngày bằng văn bản, trừ trường hợp pháp luật quy định khác. Khi chấm dứt hợp đồng, bên B có trách nhiệm bàn giao đầy đủ công việc, hồ sơ, tài sản được cấp để hai bên tiến hành thanh quyết toán các quyền lợi liên quan trong thời hạn luật định.\"}, {\"kieu\": \"dieu_khoan\", \"so\": 11, \"ten\": \"Giải quyết tranh chấp\", \"noi\": \"Tranh chấp phát sinh trong quá trình thực hiện hợp đồng được giải quyết trước hết bằng thương lượng trên tinh thần hợp tác, tôn trọng lẫn nhau. Trường hợp không thương lượng được thì một trong các bên có quyền đưa ra hòa giải viên lao động hoặc cơ quan có thẩm quyền giải quyết theo quy định của pháp luật Việt Nam.\"}, {\"kieu\": \"dieu_khoan\", \"so\": 12, \"ten\": \"Điều khoản thi hành\", \"noi\": \"Hợp đồng lập thành hai bản bằng tiếng Việt có giá trị pháp lý như nhau, mỗi bên giữ một bản, có hiệu lực kể từ ngày ký. Những nội dung chưa được quy định cụ thể trong hợp đồng này sẽ được thực hiện theo nội quy lao động, thỏa ước lao động tập thể của công ty và quy định của Bộ luật Lao động hiện hành.\"}, {\"kieu\": \"ky\", \"chuc_danh\": \"Đại diện bên A\", \"nguoi\": \"Đỗ Hồng Nga\"}]"
+   }
+  ],
+  "form_dap_an": [
+   {
+    "id": 1,
+    "truong": "luong_thu_viec",
+    "nhan": "Mức lương thử việc",
+    "dinh_dang": "so_tien",
+    "gia_tri": null
+   },
+   {
+    "id": 2,
+    "truong": "tong_luong_12_thang",
+    "nhan": "Tổng lương 12 tháng đầu",
+    "dinh_dang": "so_tien",
+    "gia_tri": null
+   }
+  ]
+ }
+}

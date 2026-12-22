@@ -1,0 +1,113 @@
+{
+ "module": "quy",
+ "rows": {
+  "tham_so": [
+   {
+    "khoa": "han_muc",
+    "gia_tri": "15000000"
+   },
+   {
+    "khoa": "so_du_dau_ky",
+    "gia_tri": "14970000"
+   },
+   {
+    "khoa": "don_vi",
+    "gia_tri": "\"Công ty Cổ phần Thương mại Thịnh Vượng\""
+   },
+   {
+    "khoa": "tuan",
+    "gia_tri": "\"44/2026\""
+   },
+   {
+    "khoa": "thu_tu_cot",
+    "gia_tri": "\"nguoi,so_phieu,ngay,so_tien,trang_thai\""
+   },
+   {
+    "khoa": "vi_tri_nut",
+    "gia_tri": "\"phai\""
+   },
+   {
+    "khoa": "nhan_nut",
+    "gia_tri": "\"chuan\""
+   },
+   {
+    "khoa": "cua_so",
+    "gia_tri": "\"1180x760\""
+   }
+  ],
+  "phieu_chi": [
+   {
+    "id": 1,
+    "so_phieu": "PC2898-01",
+    "ngay": "21/10/2026",
+    "nguoi": "Phan Thị Hạnh",
+    "phong": "Bảo trì",
+    "muc_dich": "In ấn tài liệu",
+    "so_tien": 4160000,
+    "chung_tu": "",
+    "da_huy": 0,
+    "thu_tu": 1
+   },
+   {
+    "id": 2,
+    "so_phieu": "PC6218-02",
+    "ngay": "26/10/2026",
+    "nguoi": "Dương Công Phúc",
+    "phong": "Kinh doanh",
+    "muc_dich": "Vệ sinh văn phòng",
+    "so_tien": 13700000,
+    "chung_tu": "",
+    "da_huy": 0,
+    "thu_tu": 2
+   },
+   {
+    "id": 3,
+    "so_phieu": "PC3061-03",
+    "ngay": "26/10/2026",
+    "nguoi": "Phan Ánh Chi",
+    "phong": "Kho vận",
+    "muc_dich": "Mua nước uống",
+    "so_tien": 8400000,
+    "chung_tu": "Biên lai số 0004127",
+    "da_huy": 1,
+    "thu_tu": 3
+   },
+   {
+    "id": 4,
+    "so_phieu": "PC2524-04",
+    "ngay": "26/10/2026",
+    "nguoi": "Trần Đức Nam",
+    "phong": "Kế toán",
+    "muc_dich": "Mua thiết bị nhỏ",
+    "so_tien": 15000000,
+    "chung_tu": "Hóa đơn bán lẻ số 0000420",
+    "da_huy": 0,
+    "thu_tu": 4
+   },
+   {
+    "id": 5,
+    "so_phieu": "PC6556-05",
+    "ngay": "28/10/2026",
+    "nguoi": "Hồ Bích Yến",
+    "phong": "Marketing",
+    "muc_dich": "Mua thiết bị nhỏ",
+    "so_tien": 2800000,
+    "chung_tu": "Phiếu giao hàng số 0009535",
+    "da_huy": 0,
+    "thu_tu": 5
+   },
+   {
+    "id": 6,
+    "so_phieu": "PC6584-06",
+    "ngay": "28/10/2026",
+    "nguoi": "Lý Hữu Lộc",
+    "phong": "Chăm sóc khách hàng",
+    "muc_dich": "Mua nước uống",
+    "so_tien": 17000000,
+    "chung_tu": "Hóa đơn GTGT số 0009472",
+    "da_huy": 0,
+    "thu_tu": 6
+   }
+  ]
+ }
+}

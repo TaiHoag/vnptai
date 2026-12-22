@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<HDon>
+  <DLHDon>
+    <TTChung>
+      <KHMSHDon>1</KHMSHDon>
+      <KHHDon>C26THB</KHHDon>
+      <SHDon>0000808</SHDon>
+      <NLap>2026-08-21</NLap>
+      <DVTTe>VND</DVTTe>
+      <SoPO>PO-2107</SoPO>
+    </TTChung>
+    <NDHDon>
+      <NBan>
+        <Ten>Công ty CP Công nghệ Bắc Hà</Ten>
+        <MST>0102345699</MST>
+      </NBan>
+      <NMua>
+        <Ten>Công ty Cổ phần Thương mại Hòa Bình</Ten>
+        <MST>0109998880</MST>
+      </NMua>
+      <DSHHDVu>
+        <HHDVu>
+          <STT>1</STT>
+          <MHHDVu>VT-05</MHHDVu>
+          <THHDVu>Màn hình kiểm soát 27 inch</THHDVu>
+          <DVTinh>chiếc</DVTinh>
+          <SLuong>14</SLuong>
+          <DGia>5400000</DGia>
+          <ThTien>75600000</ThTien>
+        </HHDVu>
+      </DSHHDVu>
+      <TToan>
+        <TgTTTBSo>75600000</TgTTTBSo>
+      </TToan>
+    </NDHDon>
+  </DLHDon>
+</HDon>

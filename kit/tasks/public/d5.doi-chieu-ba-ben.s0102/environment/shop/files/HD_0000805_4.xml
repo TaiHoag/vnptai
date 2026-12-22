@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<HDon>
+  <DLHDon>
+    <TTChung>
+      <KHMSHDon>1</KHMSHDon>
+      <KHHDon>C26THB</KHHDon>
+      <SHDon>0000805</SHDon>
+      <NLap>2026-04-19</NLap>
+      <DVTTe>VND</DVTTe>
+      <SoPO>PO-2103</SoPO>
+    </TTChung>
+    <NDHDon>
+      <NBan>
+        <Ten>Công ty CP Vật tư Nam Sơn</Ten>
+        <MST>0102345604</MST>
+      </NBan>
+      <NMua>
+        <Ten>Công ty Cổ phần Thương mại Hòa Bình</Ten>
+        <MST>0109998880</MST>
+      </NMua>
+      <DSHHDVu>
+        <HHDVu>
+          <STT>1</STT>
+          <MHHDVu>VT-02</MHHDVu>
+          <THHDVu>Ổ cứng doanh nghiệp 4TB</THHDVu>
+          <DVTinh>chiếc</DVTinh>
+          <SLuong>12</SLuong>
+          <DGia>3100000</DGia>
+          <ThTien>37200000</ThTien>
+        </HHDVu>
+      </DSHHDVu>
+      <TToan>
+        <TgTTTBSo>37200000</TgTTTBSo>
+      </TToan>
+    </NDHDon>
+  </DLHDon>
+</HDon>

@@ -1,0 +1,23 @@
+{
+  "file": "data.xlsx",
+  "tol": 1e-06,
+  "no_new_sheets": true,
+  "groups": [
+    {
+      "name": "nhom",
+      "weight": 1.0,
+      "required": true,
+      "note": "",
+      "cells": {
+        "Sheet1!D5": "Group 1",
+        "Sheet1!D6": "Group 1, Group 2",
+        "Sheet1!D7": "Group 1, Group 2",
+        "Sheet1!D8": "Group 1",
+        "Sheet1!D9": "Group 1, Group 2",
+        "Sheet1!D10": "Group 1",
+        "Sheet1!D11": "Group 1, Group 2"
+      },
+      "grids": {}
+    }
+  ]
+}

@@ -1,0 +1,60 @@
+{
+ "module": "tai_lieu",
+ "tai_lieu": "doi_chieu_nhap_kho",
+ "rows": {
+  "tham_so": [
+   {
+    "khoa": "vi_tri_thanh_cong_cu",
+    "gia_tri": "\"tren\""
+   },
+   {
+    "khoa": "vi_tri_form",
+    "gia_tri": "\"phai\""
+   },
+   {
+    "khoa": "muc_phong_mac_dinh",
+    "gia_tri": "100"
+   }
+  ],
+  "trang": [
+   {
+    "id": 1,
+    "so_trang": 1,
+    "khoi": "[{\"kieu\": \"tieu_de_nho\", \"chu\": \"Công ty Cổ phần Dịch vụ An Khang\"}, {\"kieu\": \"tieu_de\", \"chu\": \"Hóa đơn giá trị gia tăng\"}, {\"kieu\": \"so_hieu\", \"so\": \"0004702\"}, {\"kieu\": \"truong\", \"nhan\": \"Ngày lập:\", \"gia_tri\": \"23/11/2026\"}, {\"kieu\": \"truong\", \"nhan\": \"Đơn vị mua:\", \"gia_tri\": \"Công ty TNHH MTV Xây dựng Minh Phát\"}, {\"kieu\": \"bang\", \"cot\": [\"Tên hàng\", \"ĐVT\", \"Số lượng\", \"Đơn giá\", \"Thành tiền\"], \"hang\": [[\"Bột giặt túi 3 kg\", \"túi\", 24, \"250.000\", \"6.000.000\"], [\"Giấy ăn túi 100 tờ\", \"gói\", 59, \"45.000\", \"2.655.000\"], [\"Chè thái nguyên\", \"túi\", 50, \"105.000\", \"5.250.000\"], [\"Gạo ST25 túi 5 kg\", \"túi\", 55, \"155.000\", \"8.525.000\"], [\"Trà xanh đóng chai\", \"thùng\", 32, \"155.000\", \"4.960.000\"], [\"Sữa tươi tiệt trùng\", \"thùng\", 31, \"105.000\", \"3.255.000\"], [\"Bánh quy bơ\", \"hộp\", 20, \"250.000\", \"5.000.000\"], [\"Mì gói gia vị\", \"kiện\", 29, \"155.000\", \"4.495.000\"]]}, {\"kieu\": \"truong\", \"nhan\": \"Cộng tiền hàng:\", \"gia_tri\": \"40.140.000 đ\"}, {\"kieu\": \"truong\", \"nhan\": \"Thuế GTGT 8%:\", \"gia_tri\": \"3.211.200 đ\"}, {\"kieu\": \"truong\", \"nhan\": \"Tổng thanh toán theo hóa đơn:\", \"gia_tri\": \"43.351.200 đ\"}, {\"kieu\": \"ky\", \"chuc_danh\": \"Người bán hàng\", \"nguoi\": \"Hồ Hồng Vân\"}]"
+   },
+   {
+    "id": 2,
+    "so_trang": 2,
+    "khoi": "[{\"kieu\": \"tieu_de_nho\", \"chu\": \"Công ty Cổ phần Dịch vụ An Khang\"}, {\"kieu\": \"tieu_de\", \"chu\": \"Phiếu giao hàng\"}, {\"kieu\": \"so_hieu\", \"so\": \"PGH-8767\"}, {\"kieu\": \"truong\", \"nhan\": \"Giao cho:\", \"gia_tri\": \"Công ty TNHH MTV Xây dựng Minh Phát\"}, {\"kieu\": \"bang\", \"cot\": [\"Tên hàng\", \"ĐVT\", \"Số lượng giao\"], \"hang\": [[\"Bột giặt túi 3 kg\", \"túi\", 24], [\"Giấy ăn túi 100 tờ\", \"gói\", 59], [\"Chè thái nguyên\", \"túi\", 50], [\"Gạo ST25 túi 5 kg\", \"túi\", 55], [\"Trà xanh đóng chai\", \"thùng\", 32], [\"Sữa tươi tiệt trùng\", \"thùng\", 26], [\"Bánh quy bơ\", \"hộp\", 20], [\"Mì gói gia vị\", \"kiện\", 29]]}, {\"kieu\": \"doan\", \"chu\": \"Số lượng giao ghi theo xe hàng chuyến đầu; hàng giao bù và hàng đổi được ghi nhận ở biên bản kiểm nhận bên mua.\"}, {\"kieu\": \"ky\", \"chuc_danh\": \"Người giao hàng\", \"nguoi\": \"Vũ Văn Phong\"}]"
+   },
+   {
+    "id": 3,
+    "so_trang": 3,
+    "khoi": "[{\"kieu\": \"tieu_de_nho\", \"chu\": \"Công ty TNHH MTV Xây dựng Minh Phát\"}, {\"kieu\": \"tieu_de\", \"chu\": \"Biên bản kiểm nhận hàng hóa\"}, {\"kieu\": \"so_hieu\", \"so\": \"BBKN-671\"}, {\"kieu\": \"truong\", \"nhan\": \"Theo hóa đơn số:\", \"gia_tri\": \"0004702\"}, {\"kieu\": \"bang\", \"cot\": [\"Tên hàng\", \"Số lượng nhận đạt\", \"Ghi chú\"], \"hang\": [[\"Bột giặt túi 3 kg\", 24, \"Đủ\"], [\"Giấy ăn túi 100 tờ\", 59, \"Đủ\"], [\"Chè thái nguyên\", 40, \"Thiếu hàng\"], [\"Gạo ST25 túi 5 kg\", 55, \"Đủ\"], [\"Trà xanh đóng chai\", 32, \"Hàng hỏng đã đổi, nhận đủ\"], [\"Sữa tươi tiệt trùng\", 31, \"Đã giao bù, nhận đủ\"], [\"Bánh quy bơ\", 20, \"Đủ\"], [\"Mì gói gia vị\", 29, \"Đủ\"]]}, {\"kieu\": \"doan\", \"chu\": \"Số lượng nhận đạt là số lượng thực nhập kho sau khi kiểm đếm và loại hàng không đạt chất lượng.\"}, {\"kieu\": \"ky\", \"chuc_danh\": \"Thủ kho\", \"nguoi\": \"Phạm Mỹ Yến\"}, {\"kieu\": \"ky\", \"chuc_danh\": \"Kế toán kho\", \"nguoi\": \"Đỗ Công Thiên\"}]"
+   }
+  ],
+  "form_dap_an": [
+   {
+    "id": 1,
+    "truong": "mat_hang_thieu",
+    "nhan": "Tên mặt hàng nhận thiếu",
+    "dinh_dang": "chu",
+    "gia_tri": null
+   },
+   {
+    "id": 2,
+    "truong": "so_luong_thieu",
+    "nhan": "Số lượng nhận thiếu",
+    "dinh_dang": "so_tien",
+    "gia_tri": null
+   },
+   {
+    "id": 3,
+    "truong": "so_tien_thanh_toan",
+    "nhan": "Số tiền phải thanh toán (đã gồm thuế GTGT)",
+    "dinh_dang": "so_tien",
+    "gia_tri": null
+   }
+  ]
+ }
+}

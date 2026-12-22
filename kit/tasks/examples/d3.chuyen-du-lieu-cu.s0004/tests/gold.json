@@ -1,0 +1,71 @@
+{
+  "columns": [
+    "ma_kh",
+    "ho_ten",
+    "don_vi",
+    "ngay_dang_ky",
+    "nhom"
+  ],
+  "expected_rows": {
+    "KH-101": {
+      "ma_kh": "KH-101",
+      "ho_ten": "Hồ Thị Thu Thủy",
+      "don_vi": "Công ty Cổ phần Thương mại Hòa Bình",
+      "ngay_dang_ky": "2024-11-07",
+      "nhom": "VIP"
+    },
+    "KH-102": {
+      "ma_kh": "KH-102",
+      "ho_ten": "Dương Mạnh Cường",
+      "don_vi": "Phòng Kinh doanh Miền Bắc",
+      "ngay_dang_ky": "2025-04-06",
+      "nhom": "PHO_THONG"
+    },
+    "KH-103": {
+      "ma_kh": "KH-103",
+      "ho_ten": "Ngô Thị Thanh Hương",
+      "don_vi": "Công ty Cổ phần Thương mại Hòa Bình",
+      "ngay_dang_ky": "2025-11-07",
+      "nhom": "DAI_LY"
+    },
+    "KH-104": {
+      "ma_kh": "KH-104",
+      "ho_ten": "Trần Thị Bích Ngọc",
+      "don_vi": "Chi nhánh Đà Nẵng",
+      "ngay_dang_ky": "2023-12-22",
+      "nhom": "VIP"
+    },
+    "KH-105": {
+      "ma_kh": "KH-105",
+      "ho_ten": "Trịnh Mai Phương",
+      "don_vi": "Công ty TNHH Thiết bị Sao Mai",
+      "ngay_dang_ky": "2023-12-23",
+      "nhom": "DOANH_NGHIEP"
+    },
+    "KH-106": {
+      "ma_kh": "KH-106",
+      "ho_ten": "Hồ Thị Thu Thủy",
+      "don_vi": "Công ty Cổ phần Thương mại Hòa Bình",
+      "ngay_dang_ky": "2023-03-03",
+      "nhom": "DAI_LY"
+    },
+    "KH-107": {
+      "ma_kh": "KH-107",
+      "ho_ten": "Chu Văn Khánh",
+      "don_vi": "Trung tâm Dịch vụ Kỹ thuật",
+      "ngay_dang_ky": "2025-05-04",
+      "nhom": "DOANH_NGHIEP"
+    },
+    "KH-108": {
+      "ma_kh": "KH-108",
+      "ho_ten": "Tạ Quang Huy",
+      "don_vi": "Phòng Hành chính Tổng hợp",
+      "ngay_dang_ky": "2025-11-24",
+      "nhom": "DAI_LY"
+    }
+  },
+  "dropped": {},
+  "_meta": {
+    "chot_so": "2026-08-09"
+  }
+}

@@ -1,0 +1,66 @@
+{
+ "module": "hoa_don",
+ "rows": {
+  "tham_so": [
+   {
+    "khoa": "vi_tri_thanh_cong_cu",
+    "gia_tri": "\"tren\""
+   },
+   {
+    "khoa": "vi_tri_form",
+    "gia_tri": "\"phai\""
+   },
+   {
+    "khoa": "muc_phong_mac_dinh",
+    "gia_tri": "100"
+   }
+  ],
+  "chung_tu": [
+   {
+    "id": 1,
+    "so_trang": 1,
+    "ten": "HD_66580.png"
+   },
+   {
+    "id": 2,
+    "so_trang": 2,
+    "ten": "HD_36661.png"
+   },
+   {
+    "id": 3,
+    "so_trang": 3,
+    "ten": "HD_97602.png"
+   }
+  ],
+  "form_dap_an": [
+   {
+    "truong": "ten_cua_hang",
+    "nhan": "Tên cửa hàng",
+    "dinh_dang": "chu",
+    "id": 1,
+    "gia_tri": ""
+   },
+   {
+    "truong": "dia_chi",
+    "nhan": "Địa chỉ cửa hàng",
+    "dinh_dang": "chu",
+    "id": 2,
+    "gia_tri": ""
+   },
+   {
+    "truong": "thoi_gian",
+    "nhan": "Thời gian bán (dd/mm/yyyy hh:mm)",
+    "dinh_dang": "ngay_gio",
+    "id": 3,
+    "gia_tri": ""
+   },
+   {
+    "truong": "tong_tien",
+    "nhan": "Tổng tiền thanh toán (số nguyên đồng)",
+    "dinh_dang": "so",
+    "id": 4,
+    "gia_tri": ""
+   }
+  ]
+ }
+}

@@ -1,0 +1,21 @@
+{"timestamp": "12/04/2026 05:05:00", "tz": "UTC", "severity": "INFO", "service": "billing", "err_code": null, "detail": "Heartbeat OK"}
+{"timestamp": "12/04/2026 05:25:00", "tz": "UTC", "severity": "INFO", "service": "billing", "err_code": null, "detail": "Metric sync seq=745"}
+{"timestamp": "12/04/2026 05:45:00", "tz": "UTC", "severity": "INFO", "service": "billing", "err_code": null, "detail": "Metric sync seq=765"}
+{"timestamp": "12/04/2026 13:05:00", "tz": "+07:00", "severity": "INFO", "service": "node-07", "err_code": null, "detail": "Heartbeat OK"}
+{"timestamp": "12/04/2026 13:25:00", "tz": "+07:00", "severity": "INFO", "service": "node-07", "err_code": null, "detail": "Metric sync seq=805"}
+{"timestamp": "12/04/2026 13:45:00", "tz": "+07:00", "severity": "INFO", "service": "node-07", "err_code": null, "detail": "Metric sync seq=825"}
+{"timestamp": "12/04/2026 07:05:00", "tz": "UTC", "severity": "INFO", "service": "billing", "err_code": null, "detail": "Heartbeat OK"}
+{"timestamp": "12/04/2026 07:25:00", "tz": "UTC", "severity": "INFO", "service": "billing", "err_code": null, "detail": "Metric sync seq=865"}
+{"timestamp": "12/04/2026 07:45:00", "tz": "UTC", "severity": "INFO", "service": "billing", "err_code": null, "detail": "Metric sync seq=885"}
+{"timestamp": "12/04/2026 15:05:00", "tz": "+07:00", "severity": "INFO", "service": "node-07", "err_code": null, "detail": "Heartbeat OK"}
+{"timestamp": "12/04/2026 08:17:30", "tz": "UTC", "severity": "ERROR", "service": "node-07", "err_code": "ERR-112", "detail": "Token signature verification failed"}
+{"timestamp": "12/04/2026 15:25:00", "tz": "+07:00", "severity": "INFO", "service": "node-07", "err_code": null, "detail": "Metric sync seq=925"}
+{"timestamp": "12/04/2026 15:45:00", "tz": "+07:00", "severity": "INFO", "service": "node-07", "err_code": null, "detail": "Metric sync seq=945"}
+{"timestamp": "12/04/2026 09:05:00", "tz": "UTC", "severity": "INFO", "service": "billing", "err_code": null, "detail": "Heartbeat OK"}
+{"timestamp": "12/04/2026 09:25:00", "tz": "UTC", "severity": "INFO", "service": "billing", "err_code": null, "detail": "Metric sync seq=985"}
+{"timestamp": "12/04/2026 09:45:00", "tz": "UTC", "severity": "INFO", "service": "billing", "err_code": null, "detail": "Metric sync seq=1005"}
+{"timestamp": "12/04/2026 17:05:00", "tz": "+07:00", "severity": "INFO", "service": "node-07", "err_code": null, "detail": "Heartbeat OK"}
+{"timestamp": "12/04/2026 10:12:55", "tz": "UTC", "severity": "ERROR", "service": "node-07", "err_code": "ERR-113", "detail": "Connection timed out to upstream"}
+{"timestamp": "12/04/2026 17:25:00", "tz": "+07:00", "severity": "INFO", "service": "node-07", "err_code": null, "detail": "Metric sync seq=1045"}
+{"timestamp": "12/04/2026 17:45:00", "tz": "+07:00", "severity": "INFO", "service": "node-07", "err_code": null, "detail": "Metric sync seq=1065"}
+{"timestamp": "12/04/2026 18:15:00", "tz": "UTC", "severity": "ERROR", "service": "billing", "err_code": "ERR-114", "detail": "Next day event in UTC"}

@@ -1,0 +1,12 @@
+ts="15-02-2026 12:05:00" tz=+07:00 level=INFO svc=notify msg="Heartbeat OK"
+ts="15-02-2026 13:05:00" tz=+07:00 level=INFO svc=svc-alpha msg="Heartbeat OK"
+ts="15-02-2026 06:40:44" tz=+00:00 level=ERROR svc=svc-alpha err=ERR-115 msg="Downstream HTTP 502 bad gateway"
+    at ServiceHandler.process(ServiceHandler.java:142)
+    Caused by: ERROR InternalRetryException [ERR-115]
+    at RetryExecutor.call(RetryExecutor.java:58)
+ts="15-02-2026 14:05:00" tz=+07:00 level=INFO svc=notify msg="Heartbeat OK"
+ts="15-02-2026 15:05:00" tz=+07:00 level=INFO svc=svc-alpha msg="Heartbeat OK"
+ts="15-02-2026 08:29:50" tz=+00:00 level=ERROR svc=svc-alpha err=ERR-116 msg="Downstream HTTP 502 bad gateway"
+ts="15-02-2026 09:05:00" tz=+00:00 level=INFO svc=notify msg="Heartbeat OK"
+ts="15-02-2026 17:05:00" tz=+07:00 level=INFO svc=svc-alpha msg="Heartbeat OK"
+ts="15-02-2026 18:15:00" tz=+00:00 level=ERROR svc=notify err=ERR-118 msg="Next day event in UTC"

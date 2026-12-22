@@ -1,0 +1,22 @@
+services:
+  main:
+    depends_on:
+      shop:
+        condition: service_healthy
+  shop:
+    image: vnptaihackathon/track2-biz-app@sha256:70569ca34ce409835367aa8806605320f89d0cc2b0d93a3a2f8547e644908be5
+    pull_policy: missing
+    env_file: ./shop/biz.env
+    environment:
+      SHOP_SESSION_TOKEN: "7c3e91a5d28f"
+      SHOP_APP_NAME: "Quản trị bán hàng An Phú"
+    volumes:
+      - ./shop/seed.sql:/seed/seed.sql:ro
+    networks:
+      default:
+        aliases: ["shop.local"]
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2).close()"]
+      interval: 1s
+      timeout: 3s
+      retries: 30

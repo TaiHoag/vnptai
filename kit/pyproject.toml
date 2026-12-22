@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vnptai-track2"
+dynamic = ["version"]
+description = "Lệnh track2 của VNPT AI Hackathon 2026 Track 2: chạy harness trên bộ task theo cấu hình chuẩn và đóng gói bài nộp"
+requires-python = ">=3.12"
+dependencies = ["harbor==0.27.0"]
+
+[project.scripts]
+track2 = "track2.cli:main"
+
+[tool.setuptools]
+packages = ["track2"]
+
+[tool.setuptools.dynamic]
+version = {attr = "track2.__version__"}

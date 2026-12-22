@@ -1,0 +1,22 @@
+schema_version = "1.4"
+
+artifacts = [
+  { source = "/app/output" },
+]
+
+[task]
+name = "btc/d4.hoa-don-viet-tay.s0100"
+version = "0.1.0"
+
+[agent]
+timeout_sec = 600.0
+
+[environment]
+build_timeout_sec = 600.0
+network_mode = "allowlist"
+allowed_hosts = ["pypi.org", "files.pythonhosted.org", "deb.debian.org"]
+
+[verifier]
+timeout_sec = 120.0
+environment_mode = "separate"
+network_mode = "no-network"

@@ -1,0 +1,7 @@
+Tài liệu dự án: Chuyển đổi hệ thống kế toán
+Mã dự án: DA-204
+Loại tài liệu: bien_ban (Biên bản rà soát)
+Ngày tài liệu: 20/06/2025
+Người lập: Hoàng Tuấn Anh
+Phiên bản nội bộ: v1
+Trạng thái: BINH_THUONG

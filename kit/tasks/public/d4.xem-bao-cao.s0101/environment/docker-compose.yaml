@@ -1,0 +1,20 @@
+services:
+  main:
+    command: ["sh", "-c", "rm -f /tmp/.X11-unix/X99 /tmp/.X11-unix/.san_sang /tmp/.X99-lock; Xvfb :99 -screen 0 1280x800x24 -nolisten tcp >/tmp/xvfb.log 2>&1 & sleep 1; touch /tmp/.X11-unix/.san_sang; exec sleep infinity"]
+    volumes:
+      - x11:/tmp/.X11-unix
+    depends_on:
+      gui:
+        condition: service_started
+  gui:
+    image: vnptaihackathon/track2-gui-service@sha256:1f6421dbdcef492491bdb37e1fdf88d6da76581fd0b08edfe928a3c24af22fbf
+    pull_policy: missing
+    network_mode: none
+    environment:
+      BTC_GUI_DATA_DIR: /data
+    command: ["python3", "/srv/service.py", "serve-gui", "--module", "tai_lieu", "--seed", "/seed/seed.json", "--app", "/srv/apps/g3_xem_chung_tu.py", "--display", ":99"]
+    volumes:
+      - ./gui/seed.json:/seed/seed.json:ro
+      - x11:/tmp/.X11-unix
+volumes:
+  x11: {}

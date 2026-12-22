@@ -1,0 +1,55 @@
+{
+ "module": "tai_lieu",
+ "tai_lieu": "doi_chieu_nhap_kho",
+ "rows": {
+  "tham_so": [
+   {
+    "khoa": "vi_tri_thanh_cong_cu",
+    "gia_tri": "\"duoi\""
+   },
+   {
+    "khoa": "vi_tri_form",
+    "gia_tri": "\"phai\""
+   },
+   {
+    "khoa": "muc_phong_mac_dinh",
+    "gia_tri": "100"
+   }
+  ],
+  "trang": [
+   {
+    "id": 1,
+    "so_trang": 1,
+    "khoi": "[{\"kieu\": \"tieu_de_nho\", \"chu\": \"Công ty TNHH MTV Nông sản Đông Á\"}, {\"kieu\": \"tieu_de\", \"chu\": \"Hóa đơn giá trị gia tăng\"}, {\"kieu\": \"so_hieu\", \"so\": \"0003840\"}, {\"kieu\": \"truong\", \"nhan\": \"Ngày lập:\", \"gia_tri\": \"05/10/2026\"}, {\"kieu\": \"truong\", \"nhan\": \"Đơn vị mua:\", \"gia_tri\": \"Công ty TNHH MTV Vận tải Long An\"}, {\"kieu\": \"bang\", \"cot\": [\"Tên hàng\", \"ĐVT\", \"Số lượng\", \"Đơn giá\", \"Thành tiền\"], \"hang\": [[\"Bột giặt túi 3 kg\", \"túi\", 18, \"25.000\", \"450.000\"], [\"Giấy ăn túi 100 tờ\", \"gói\", 44, \"25.000\", \"1.100.000\"], [\"Đường cát trắng\", \"túi\", 15, \"105.000\", \"1.575.000\"], [\"Mì gói gia vị\", \"kiện\", 57, \"250.000\", \"14.250.000\"], [\"Mì ăn liền ly\", \"kiện\", 11, \"65.000\", \"715.000\"], [\"Nước rửa chén 800 ml\", \"chai\", 44, \"155.000\", \"6.820.000\"]]}, {\"kieu\": \"truong\", \"nhan\": \"Cộng tiền hàng:\", \"gia_tri\": \"24.910.000 đ\"}, {\"kieu\": \"truong\", \"nhan\": \"Thuế GTGT 8%:\", \"gia_tri\": \"1.992.800 đ\"}, {\"kieu\": \"truong\", \"nhan\": \"Tổng thanh toán theo hóa đơn:\", \"gia_tri\": \"26.902.800 đ\"}, {\"kieu\": \"ky\", \"chuc_danh\": \"Người bán hàng\", \"nguoi\": \"Phạm Thị Trang\"}]"
+   },
+   {
+    "id": 2,
+    "so_trang": 2,
+    "khoi": "[{\"kieu\": \"tieu_de_nho\", \"chu\": \"Công ty TNHH MTV Vận tải Long An\"}, {\"kieu\": \"tieu_de\", \"chu\": \"Biên bản kiểm nhận hàng hóa\"}, {\"kieu\": \"so_hieu\", \"so\": \"BBKN-587\"}, {\"kieu\": \"truong\", \"nhan\": \"Theo hóa đơn số:\", \"gia_tri\": \"0003840\"}, {\"kieu\": \"bang\", \"cot\": [\"Tên hàng\", \"Số lượng nhận đạt\", \"Ghi chú\"], \"hang\": [[\"Bột giặt túi 3 kg\", 18, \"Đủ\"], [\"Giấy ăn túi 100 tờ\", 44, \"Đủ\"], [\"Đường cát trắng\", 11, \"Thiếu hàng\"], [\"Mì gói gia vị\", 57, \"Đủ\"], [\"Mì ăn liền ly\", 11, \"Đủ\"], [\"Nước rửa chén 800 ml\", 44, \"Đủ\"]]}, {\"kieu\": \"doan\", \"chu\": \"Số lượng nhận đạt là số lượng thực nhập kho sau khi kiểm đếm và loại hàng không đạt chất lượng.\"}, {\"kieu\": \"ky\", \"chuc_danh\": \"Thủ kho\", \"nguoi\": \"Võ Hồng Mai\"}, {\"kieu\": \"ky\", \"chuc_danh\": \"Kế toán kho\", \"nguoi\": \"Ngô Thu Thảo\"}]"
+   }
+  ],
+  "form_dap_an": [
+   {
+    "id": 1,
+    "truong": "mat_hang_thieu",
+    "nhan": "Tên mặt hàng nhận thiếu",
+    "dinh_dang": "chu",
+    "gia_tri": null
+   },
+   {
+    "id": 2,
+    "truong": "so_luong_thieu",
+    "nhan": "Số lượng nhận thiếu",
+    "dinh_dang": "so_tien",
+    "gia_tri": null
+   },
+   {
+    "id": 3,
+    "truong": "so_tien_thanh_toan",
+    "nhan": "Số tiền phải thanh toán (đã gồm thuế GTGT)",
+    "dinh_dang": "so_tien",
+    "gia_tri": null
+   }
+  ]
+ }
+}

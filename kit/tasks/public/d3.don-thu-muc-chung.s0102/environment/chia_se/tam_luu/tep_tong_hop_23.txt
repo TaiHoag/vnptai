@@ -1,0 +1,4 @@
+Dự án Nâng cấp hạ tầng mạng nội bộ (DA-201) - Tài liệu thuộc nhóm Biên bản rà soát.
+Bản thảo máy trạm khởi tạo ngày 16/05/2025; người phụ trách Nguyễn Minh Khôi (v2).
+Văn bản được lãnh đạo ký phê duyệt chính thức ngày 21 tháng 05 năm 2025 (Ngày phê duyệt cuối: ngày 21 tháng 05 năm 2025).
+Trạng thái kiểm soát: Đã hoàn tất rà soát, đủ điều kiện đưa vào kho sắp xếp

@@ -1,0 +1,270 @@
+{
+ "module": "cham_cong",
+ "rows": {
+  "tham_so": [
+   {
+    "khoa": "tuan",
+    "gia_tri": "\"53/2026 (28/12/2026 - 03/01/2027)\""
+   },
+   {
+    "khoa": "vi_tri_tab",
+    "gia_tri": "\"duoi\""
+   },
+   {
+    "khoa": "thu_tu_tab",
+    "gia_tri": "\"cong_truoc\""
+   },
+   {
+    "khoa": "cua_so",
+    "gia_tri": "\"1120x740\""
+   }
+  ],
+  "nhan_vien": [
+   {
+    "id": 1,
+    "ten": "Ngô Hữu Dũng",
+    "nhom": "Marketing",
+    "thu_viec": 0,
+    "quyen_phep": 4
+   },
+   {
+    "id": 2,
+    "ten": "Lê Đức Thái",
+    "nhom": "Marketing",
+    "thu_viec": 0,
+    "quyen_phep": 8
+   },
+   {
+    "id": 3,
+    "ten": "Võ Trung Duệ",
+    "nhom": "Marketing",
+    "thu_viec": 0,
+    "quyen_phep": 10
+   },
+   {
+    "id": 4,
+    "ten": "Hồ Thanh Hoa",
+    "nhom": "Marketing",
+    "thu_viec": 1,
+    "quyen_phep": 8
+   },
+   {
+    "id": 5,
+    "ten": "Huỳnh Bích Tuyết",
+    "nhom": "Hành chính",
+    "thu_viec": 0,
+    "quyen_phep": 9
+   }
+  ],
+  "bang_cong": [
+   {
+    "id": 1,
+    "nhan_vien_id": 1,
+    "ngay": "2026-12-28",
+    "ky_hieu": "N"
+   },
+   {
+    "id": 2,
+    "nhan_vien_id": 1,
+    "ngay": "2026-12-29",
+    "ky_hieu": "N"
+   },
+   {
+    "id": 3,
+    "nhan_vien_id": 1,
+    "ngay": "2026-12-30",
+    "ky_hieu": "N"
+   },
+   {
+    "id": 4,
+    "nhan_vien_id": 1,
+    "ngay": "2026-12-31",
+    "ky_hieu": "TR"
+   },
+   {
+    "id": 5,
+    "nhan_vien_id": 1,
+    "ngay": "2027-01-01",
+    "ky_hieu": "L"
+   },
+   {
+    "id": 6,
+    "nhan_vien_id": 2,
+    "ngay": "2026-12-28",
+    "ky_hieu": "N"
+   },
+   {
+    "id": 7,
+    "nhan_vien_id": 2,
+    "ngay": "2026-12-29",
+    "ky_hieu": "TR"
+   },
+   {
+    "id": 8,
+    "nhan_vien_id": 2,
+    "ngay": "2026-12-30",
+    "ky_hieu": "N"
+   },
+   {
+    "id": 9,
+    "nhan_vien_id": 2,
+    "ngay": "2026-12-31",
+    "ky_hieu": "N"
+   },
+   {
+    "id": 10,
+    "nhan_vien_id": 2,
+    "ngay": "2027-01-01",
+    "ky_hieu": "L"
+   },
+   {
+    "id": 11,
+    "nhan_vien_id": 3,
+    "ngay": "2026-12-28",
+    "ky_hieu": "TR"
+   },
+   {
+    "id": 12,
+    "nhan_vien_id": 3,
+    "ngay": "2026-12-29",
+    "ky_hieu": "N"
+   },
+   {
+    "id": 13,
+    "nhan_vien_id": 3,
+    "ngay": "2026-12-30",
+    "ky_hieu": "N"
+   },
+   {
+    "id": 14,
+    "nhan_vien_id": 3,
+    "ngay": "2026-12-31",
+    "ky_hieu": "N"
+   },
+   {
+    "id": 15,
+    "nhan_vien_id": 3,
+    "ngay": "2027-01-01",
+    "ky_hieu": "L"
+   },
+   {
+    "id": 16,
+    "nhan_vien_id": 4,
+    "ngay": "2026-12-28",
+    "ky_hieu": "N"
+   },
+   {
+    "id": 17,
+    "nhan_vien_id": 4,
+    "ngay": "2026-12-29",
+    "ky_hieu": "N"
+   },
+   {
+    "id": 18,
+    "nhan_vien_id": 4,
+    "ngay": "2026-12-30",
+    "ky_hieu": "N"
+   },
+   {
+    "id": 19,
+    "nhan_vien_id": 4,
+    "ngay": "2026-12-31",
+    "ky_hieu": "N"
+   },
+   {
+    "id": 20,
+    "nhan_vien_id": 4,
+    "ngay": "2027-01-01",
+    "ky_hieu": "L"
+   },
+   {
+    "id": 21,
+    "nhan_vien_id": 5,
+    "ngay": "2026-12-28",
+    "ky_hieu": "N"
+   },
+   {
+    "id": 22,
+    "nhan_vien_id": 5,
+    "ngay": "2026-12-29",
+    "ky_hieu": "N"
+   },
+   {
+    "id": 23,
+    "nhan_vien_id": 5,
+    "ngay": "2026-12-30",
+    "ky_hieu": "TR"
+   },
+   {
+    "id": 24,
+    "nhan_vien_id": 5,
+    "ngay": "2026-12-31",
+    "ky_hieu": "N"
+   },
+   {
+    "id": 25,
+    "nhan_vien_id": 5,
+    "ngay": "2027-01-01",
+    "ky_hieu": "L"
+   }
+  ],
+  "ky_hieu_ca": [
+   {
+    "ky_hieu": "N",
+    "ten": "Ca ngày",
+    "mau": "#cfe8ff",
+    "quy_doi": 1.0
+   },
+   {
+    "ky_hieu": "TR",
+    "ten": "Ca trực (bắt buộc có mặt)",
+    "mau": "#ffd0a0",
+    "quy_doi": 1.5
+   },
+   {
+    "ky_hieu": "L",
+    "ten": "Nghỉ lễ",
+    "mau": "#e0d4ff",
+    "quy_doi": 1.0
+   }
+  ],
+  "don_nghi_phep": [
+   {
+    "id": 3,
+    "nguoi_id": 2,
+    "tu_ngay": "31/12/2026",
+    "den_ngay": "31/12/2026",
+    "so_ngay": 1,
+    "ngay_nop": "19/12/2026",
+    "phong": "Marketing"
+   },
+   {
+    "id": 1,
+    "nguoi_id": 4,
+    "tu_ngay": "30/12/2026",
+    "den_ngay": "30/12/2026",
+    "so_ngay": 1,
+    "ngay_nop": "17/12/2026",
+    "phong": "Marketing"
+   },
+   {
+    "id": 4,
+    "nguoi_id": 3,
+    "tu_ngay": "28/12/2026",
+    "den_ngay": "28/12/2026",
+    "so_ngay": 1,
+    "ngay_nop": "21/12/2026",
+    "phong": "Marketing"
+   },
+   {
+    "id": 2,
+    "nguoi_id": 5,
+    "tu_ngay": "29/12/2026",
+    "den_ngay": "29/12/2026",
+    "so_ngay": 1,
+    "ngay_nop": "17/12/2026",
+    "phong": "Hành chính"
+   }
+  ]
+ }
+}
