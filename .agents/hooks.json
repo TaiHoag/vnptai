@@ -1,0 +1,16 @@
+{
+  "block-env-team": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 hooks/block_env_team.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
