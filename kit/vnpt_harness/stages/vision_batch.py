@@ -44,6 +44,29 @@ async def _fetch_image_b64(env: BaseEnvironment, path: str) -> str | None:
         return None
 
 
+def parse_pages(pages_arg: str | None, default_max: int = 8) -> tuple[int, int]:
+    """Parse 1-based page range string into (first_page, page_count).
+
+    Examples:
+      parse_pages("3-5") -> (3, 3)
+      parse_pages("4")   -> (4, 1)
+      parse_pages("")    -> (1, default_max)
+    """
+    raw = str(pages_arg or "").strip()
+    fallback_max = max(1, int(default_max or 8))
+    if not raw:
+        return 1, fallback_max
+    if "-" in raw:
+        parts = raw.split("-", 1)
+        if parts[0].strip().isdigit() and parts[1].strip().isdigit():
+            first_pg = max(1, int(parts[0].strip()))
+            end_pg = max(first_pg, int(parts[1].strip()))
+            return first_pg, max(1, end_pg - first_pg + 1)
+    if raw.isdigit():
+        return max(1, int(raw)), 1
+    return 1, fallback_max
+
+
 async def _render_pdf_pages(
     env: BaseEnvironment,
     pdf_path: str,
@@ -76,6 +99,7 @@ async def run_batch_inspect_documents(
     paths: list[str],
     extraction_prompt: str,
     max_pages_per_pdf: int = 8,
+    first_page: int = 1,
     escalate_patterns: list[str] | None = None,
     escalate_pro: bool = True,
     concurrency: int = _DEFAULT_CONCURRENCY,
@@ -125,7 +149,13 @@ async def run_batch_inspect_documents(
             continue
         if src.lower().endswith(".pdf"):
             rem_slots = max(1, _MAX_BATCH_PAGES - len(targets))
-            pages = await _render_pdf_pages(env, src, dpi=_DEFAULT_DPI, max_pages=min(eff_max_pages, rem_slots))
+            pages = await _render_pdf_pages(
+                env,
+                src,
+                dpi=_DEFAULT_DPI,
+                max_pages=min(eff_max_pages, rem_slots),
+                first_page=max(1, int(first_page)),
+            )
             if not pages:
                 targets.append({"source": src, "page": 0, "img_path": None, "error": "pdf render failed"})
             else:

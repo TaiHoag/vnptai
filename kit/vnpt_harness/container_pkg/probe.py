@@ -12,6 +12,7 @@ import socket
 import subprocess
 import sys
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -737,16 +738,20 @@ def _pdf_page_count(p: Path, timeout_sec: float = 2.0) -> int | None:
 
 
 def _extract_doc_text(p: Path, pdf_deadline: float) -> tuple[str, bool]:
-    """Extract text from TXT/MD/DOCX/PDF. Returns (text, timed_out_or_capped)."""
+    """Extract policy prose from TXT/MD/DOCX/PDF with Vietnamese NFC normalization.
+
+    Scoped strictly to policy doc prose (NEVER applied to raw CSV/JSON/XML/hex data files).
+    Returns (text, timed_out_or_capped).
+    """
     ext = p.suffix.lower()
     if ext in (".txt", ".md"):
         try:
-            return p.read_bytes().decode("utf-8-sig", errors="replace"), False
+            return unicodedata.normalize("NFC", p.read_bytes().decode("utf-8-sig", errors="replace")), False
         except Exception:
             return "", False
     if ext == ".docx":
         try:
-            return dump_docx(p), False
+            return unicodedata.normalize("NFC", dump_docx(p)), False
         except Exception:
             return "", False
     if ext == ".pdf":
@@ -761,7 +766,7 @@ def _extract_doc_text(p: Path, pdf_deadline: float) -> tuple[str, bool]:
                     timeout=min(8.0, remaining),
                     stderr=subprocess.DEVNULL,
                 )
-                return txt, False
+                return unicodedata.normalize("NFC", txt), False
             except subprocess.TimeoutExpired:
                 return "", True
             except Exception:
@@ -784,6 +789,7 @@ def _inventory_and_extract(
     total_map_chars = 0
     total_manifest_chars = 0
     total_xlsx_chars = 0
+    pending_text_policies: list[dict[str, Any]] = []
 
     pdf_deadline = time.monotonic() + PDF_WALL_CLOCK_CAP_SEC
     pdf_extract_capped = False
@@ -849,17 +855,47 @@ def _inventory_and_extract(
                 except OSError:
                     pass
                 compact_str = json.dumps(data.get("sheets", {}), ensure_ascii=False)
-                rem_x = max(0, 4_000 - total_xlsx_chars)
-                preview_x = compact_str[:rem_x]
-                total_xlsx_chars += len(preview_x)
+                schema_card: dict[str, Any] = {}
+                sheets_map = data.get("sheets") or {}
+                stats_map = data.get("sheet_stats") or {}
+                for sname, rows in sheets_map.items():
+                    if not isinstance(rows, list):
+                        continue
+                    row_count = int((stats_map.get(sname) or {}).get("total_rows") or len(rows))
+                    header_idx = 0
+                    for r_i, r_obj in enumerate(rows[:5]):
+                        if isinstance(r_obj, dict) and len(r_obj.get("cols") or {}) >= 2:
+                            header_idx = r_i
+                            break
+                    h_row = rows[header_idx] if rows else {}
+                    headers = {
+                        col: (val.get("v") if isinstance(val, dict) else val)
+                        for col, val in list((h_row.get("cols") or {}).items())[:24]
+                    }
+                    sample_rows = []
+                    for s_row in rows[header_idx + 1 : header_idx + 3]:
+                        if isinstance(s_row, dict):
+                            sample_rows.append({
+                                "row": s_row.get("row"),
+                                "cols": {ck: cv for ck, cv in list((s_row.get("cols") or {}).items())[:24]},
+                            })
+                    schema_card[sname] = {
+                        "row_count": row_count,
+                        "header_row": h_row.get("row") if isinstance(h_row, dict) else None,
+                        "headers": headers,
+                        "sample_rows": sample_rows,
+                    }
+                card_json = json.dumps(schema_card, ensure_ascii=False, sort_keys=True)
+                total_xlsx_chars += len(card_json)
                 xlsx_summary.append({
                     "path": rel_str,
                     "name": p.name,
                     "saved_path": str(saved_xlsx),
-                    "sheets": list(data.get("sheets", {}).keys()),
+                    "sheets": list(sheets_map.keys()),
+                    "schema_card": schema_card,
                     "total_chars": len(compact_str),
-                    "truncated": len(compact_str) > len(preview_x),
-                    "preview": preview_x,
+                    "truncated": len(compact_str) > len(card_json),
+                    "preview": card_json,
                 })
 
             # Extract policy docs across ALL discovered input_dirs.
@@ -949,10 +985,7 @@ def _inventory_and_extract(
                     except OSError:
                         pass
 
-                    map_budget = max(0, 60_000 - total_map_chars)
-                    map_preview = text[: min(25_000, map_budget)]
-                    total_map_chars += len(map_preview)
-                    policy_docs_map[rel_str] = {
+                    pending_text_policies.append({
                         "path": rel_str,
                         "name": p.name,
                         "size": st.st_size,
@@ -960,36 +993,67 @@ def _inventory_and_extract(
                         "detected_dates": dates,
                         "override_hints": hints,
                         "saved_path": str(saved_path),
-                        "total_chars": len(text),
-                        "scanned_pdf": False,
-                        "text_preview": map_preview,
-                    }
-
-                    man_budget = max(0, 14_000 - total_manifest_chars)
-                    man_preview = text[: min(4_000, man_budget)]
-                    total_manifest_chars += len(man_preview)
-                    policy_summary.append({
-                        "path": rel_str,
-                        "name": p.name,
-                        "size": st.st_size,
-                        "pages": entry.get("pages"),
-                        "detected_dates": dates,
-                        "override_hints": hints,
-                        "saved_path": str(saved_path),
-                        "total_chars": len(text),
-                        "truncated": len(text) > len(man_preview),
-                        "scanned_pdf": False,
-                        "preview": man_preview,
+                        "full_text": text,
                     })
 
             all_items.append(entry)
 
-    # Sort policy docs chronologically by latest detected date (undated last, tie-break path).
-    def _chrono_key(doc: dict[str, Any]) -> tuple[int, str, str]:
-        dates = doc.get("detected_dates") or []
+    # Sort policy docs with overrides/addenda and newest detected dates FIRST before allocating preview budgets
+    # so newer amendments are never starved by alphabetical file order.
+    def _chrono_key(doc: dict[str, Any]) -> tuple[int, int, str]:
+        path_low = str(doc.get("path") or "").lower()
+        hints = doc.get("override_hints") or []
+        dates = doc.get("detected_dates") or doc.get("dates") or []
+        is_override = (
+            0
+            if (hints or any(k in path_low for k in ("bo_sung", "phu_luc", "addendum", "override", "errata", "dinh_chinh", "dieu_chinh")))
+            else 1
+        )
+        date_rank = 0
         if dates:
-            return (0, dates[-1], doc.get("path", ""))
-        return (1, "", doc.get("path", ""))
+            mx = max(str(d) for d in dates).replace("-", "")
+            if mx.isdigit():
+                date_rank = -int(mx)
+        return (is_override, date_rank, path_low)
+
+    pending_text_policies.sort(key=_chrono_key)
+    for item in pending_text_policies:
+        rel_str = item["path"]
+        text = item["full_text"]
+        map_budget = max(0, 60_000 - total_map_chars)
+        map_preview = text[: min(25_000, map_budget)]
+        total_map_chars += len(map_preview)
+        policy_docs_map[rel_str] = {
+            "path": rel_str,
+            "name": item["name"],
+            "size": item["size"],
+            "pages": item["pages"],
+            "detected_dates": item["detected_dates"],
+            "override_hints": item["override_hints"],
+            "saved_path": item["saved_path"],
+            "total_chars": len(text),
+            "scanned_pdf": False,
+            "text_preview": map_preview,
+        }
+
+        # Align manifest preview budget with context_builder._INLINE_POLICY_CHAR_CAP (24K total, 12K/doc)
+        # so policies <= 12K chars arrive verbatim at Turn 1 with zero extra read turns.
+        man_budget = max(0, 24_000 - total_manifest_chars)
+        man_preview = text[: min(12_000, man_budget)]
+        total_manifest_chars += len(man_preview)
+        policy_summary.append({
+            "path": rel_str,
+            "name": item["name"],
+            "size": item["size"],
+            "pages": item["pages"],
+            "detected_dates": item["detected_dates"],
+            "override_hints": item["override_hints"],
+            "saved_path": item["saved_path"],
+            "total_chars": len(text),
+            "truncated": len(text) > len(man_preview),
+            "scanned_pdf": False,
+            "preview": man_preview,
+        })
 
     policy_summary.sort(key=_chrono_key)
     ordered_policy_map = dict(sorted(policy_docs_map.items(), key=lambda kv: _chrono_key(kv[1])))

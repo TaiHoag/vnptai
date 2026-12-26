@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 import hashlib
 import json
+import math
+import pathlib
 import posixpath
 import re
+import struct
 from collections import deque
 from dataclasses import dataclass
 from typing import Any
@@ -17,7 +21,12 @@ from .container_io import upload_text
 from .tools import measure_messages
 
 MAX_INLINE_OBS_CHARS = 4_200
+POLICY_INLINE_OBS_CHARS = 16_000
 MAX_BOOKMARK_RETURN_CHARS = 6_000
+MAX_POLICY_BOOKMARK_RETURN_CHARS = 16_000
+S1_INPUT_THRESHOLD_TOK = 16_000
+S1_MIN_RECLAIM_TOK = 4_000
+S2_INPUT_THRESHOLD_TOK = 32_000
 MAX_HISTORY_TOOL_CHARS = 12_000
 MAX_COMPACT_DIGEST_CHARS = 3_200
 MAX_ZONE2_STATE_CHARS = 4_000
@@ -45,15 +54,176 @@ _URL_RE = re.compile(r"https?://\S+")
 _LOOP_HINT_RE = re.compile(r"\b(?:for|while|xargs|fetch-pages)\b")
 
 
+_BPE_ENCODER: Any = None
+_BPE_INIT_DONE: bool = False
+
+
+def _get_bpe_encoder() -> Any:
+    """Lazily load bundled offline deepseek_tokenizer.json (fallback None -> safe chars/2.1)."""
+    global _BPE_ENCODER, _BPE_INIT_DONE
+    if _BPE_INIT_DONE:
+        return _BPE_ENCODER
+    _BPE_INIT_DONE = True
+    try:
+        import litellm
+        from tokenizers import Tokenizer
+
+        tok_path = pathlib.Path(litellm.__file__).resolve().parent / "litellm_core_utils" / "tokenizers" / "deepseek_tokenizer.json"
+        if tok_path.is_file():
+            _BPE_ENCODER = Tokenizer.from_file(str(tok_path))
+    except Exception:
+        _BPE_ENCODER = None
+    return _BPE_ENCODER
+
+
+def count_bpe_tokens(text: str) -> int:
+    """Count exact BPE tokens using bundled deepseek_tokenizer.json (fallback: safe Vietnamese chars/2.1)."""
+    if not text:
+        return 0
+    enc = _get_bpe_encoder()
+    if enc is not None:
+        try:
+            return len(enc.encode(text, add_special_tokens=False).ids)
+        except Exception:
+            pass
+    return int(math.ceil(len(text) / 2.1))
+
+
+def estimate_image_tokens(url: str) -> int:
+    """Resolution-aware image token estimate from PNG IHDR dimensions (28x28 patch grid), else conservative default."""
+    u = str(url or "")
+    if "base64," in u:
+        try:
+            b64_part = u.split("base64,", 1)[1][:64]
+            pad = "=" * ((4 - len(b64_part) % 4) % 4)
+            hdr = base64.b64decode(b64_part + pad, validate=False)
+            if len(hdr) >= 24 and hdr[:8] == b"\x89PNG\r\n\x1a\n" and hdr[12:16] == b"IHDR":
+                w, h = struct.unpack(">II", hdr[16:24])
+                if 1 <= w <= 8192 and 1 <= h <= 8192:
+                    patches = ((w + 27) // 28) * ((h + 27) // 28)
+                    return max(256, min(2_048, patches))
+        except Exception:
+            pass
+    if "crop" in u.lower():
+        return 350
+    return 1_500
+
+
 def estimate_prompt_tokens(
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]] | None = None,
     max_tokens: int = 2048,
 ) -> int:
-    """Vietnamese-aware prompt token estimator (chars/2.7 + 2000*n_images + tool_chars/3.5 + max_tokens)."""
-    chars, n_images = measure_messages(messages)
-    tool_chars = len(json.dumps(tools, ensure_ascii=False)) if tools else 0
-    return int(round((chars / 2.7) + (2000 * n_images) + (tool_chars / 3.5) + max(0, int(max_tokens))))
+    """Exact offline BPE token estimate (deepseek_tokenizer.json + per-message framing + resolution-aware images)."""
+    total = max(0, int(max_tokens))
+    if tools:
+        total += count_bpe_tokens(json.dumps(tools, ensure_ascii=False, sort_keys=True)) + 16
+    for msg in messages:
+        total += 6  # role/framing overhead
+        content = msg.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "image_url":
+                    url = str((part.get("image_url") or {}).get("url", ""))
+                    total += estimate_image_tokens(url)
+                elif isinstance(part, dict) and part.get("type") == "text":
+                    total += count_bpe_tokens(str(part.get("text", "")))
+                else:
+                    total += count_bpe_tokens(json.dumps(part, ensure_ascii=False, sort_keys=True))
+        elif isinstance(content, str):
+            total += count_bpe_tokens(content)
+        elif content is not None:
+            total += count_bpe_tokens(json.dumps(content, ensure_ascii=False, sort_keys=True))
+        if msg.get("tool_calls"):
+            total += count_bpe_tokens(json.dumps(msg["tool_calls"], ensure_ascii=False, sort_keys=True)) + 8
+        if msg.get("reasoning_content"):
+            total += count_bpe_tokens(str(msg["reasoning_content"]))
+    return total
+
+
+def _extract_source_paths_for_tool_call(group: list[dict[str, Any]], tool_call_id: str) -> list[str]:
+    """Extract up to 3 container paths from the matching assistant tool_call arguments."""
+    if not tool_call_id:
+        return []
+    paths: list[str] = []
+    for msg in group:
+        if msg.get("role") != "assistant" or not isinstance(msg.get("tool_calls"), list):
+            continue
+        for tc in msg["tool_calls"]:
+            if not isinstance(tc, dict) or tc.get("id") != tool_call_id:
+                continue
+            fn = tc.get("function") or {}
+            raw_args = fn.get("arguments")
+            try:
+                parsed = json.loads(raw_args) if isinstance(raw_args, str) else (dict(raw_args) if isinstance(raw_args, dict) else {})
+            except (TypeError, ValueError):
+                parsed = {}
+            for k in ("path", "file_path"):
+                v = str(parsed.get(k) or "").strip()
+                if v and v not in paths:
+                    paths.append(v)
+            cmd = str(parsed.get("command") or "")
+            if cmd:
+                for m in _CMD_PATH_RE.findall(cmd):
+                    clean = m.rstrip(".,;:)'\"")
+                    if clean and clean not in paths:
+                        paths.append(clean)
+    return paths[:3]
+
+
+def mask_old_observations_batch(
+    raw_history: list[dict[str, Any]],
+    *,
+    keep_recent_turns: int = 4,
+    min_reclaim_tokens: int = S1_MIN_RECLAIM_TOK,
+    bookmark_lookup: dict[str, str] | None = None,
+) -> tuple[bool, int]:
+    """S1 single-batch observation masking (JetBrains + Anthropic clear_at_least).
+
+    Masks bulky non-error tool observations older than `keep_recent_turns` atomic TurnGroups
+    ONLY when total reclaimable tokens >= `min_reclaim_tokens`. Never masks error traces,
+    assistant reasoning, or tool calls. Preserves extracted source path(s) and silent/explicit
+    bookmark IDs so masked policy reads remain 100% restorable. Returns (did_mask, reclaimed_tokens).
+    """
+    turns = _group_turns(raw_history)
+    if len(turns) <= keep_recent_turns:
+        return False, 0
+    cutoff = len(turns) - keep_recent_turns
+    candidates: list[tuple[dict[str, Any], int, str]] = []
+    reclaimable = 0
+    for grp in turns[:cutoff]:
+        for msg in grp:
+            if msg.get("role") != "tool":
+                continue
+            content = msg.get("content")
+            if not isinstance(content, str) or len(content) < 600:
+                continue
+            if content.startswith("[OBSERVATION MASKED:"):
+                continue
+            # Preserve error traces / tracebacks / gate rejections verbatim.
+            if any(marker in content for marker in ("ERROR:", "Traceback", "EXIT=1", "EXIT=2", "BLOCKED", "PRE-COMMIT GATE: REJECT")):
+                continue
+            bm_match = _BOOKMARK_REF_RE.search(content)
+            bm_id = bm_match.group(1) if bm_match else ""
+            if not bm_id and bookmark_lookup:
+                bm_id = bookmark_lookup.get(_sha256_hex(content), "")
+            src_paths = _extract_source_paths_for_tool_call(grp, str(msg.get("tool_call_id") or ""))
+            hints: list[str] = []
+            if src_paths:
+                hints.append("source=" + ", ".join(src_paths))
+            if bm_id:
+                hints.append(f"load_bookmark('{bm_id}')")
+            hint_str = ("; " + "; ".join(hints)) if hints else ""
+            placeholder = f"[OBSERVATION MASKED: {len(content)} chars omitted in S1 batch{hint_str}]"
+            saved = max(0, count_bpe_tokens(content) - count_bpe_tokens(placeholder))
+            if saved >= 120:
+                candidates.append((msg, saved, placeholder))
+                reclaimable += saved
+    if reclaimable < min_reclaim_tokens:
+        return False, 0
+    for msg, _, placeholder in candidates:
+        msg["content"] = placeholder
+    return True, reclaimable
 
 
 def _is_micro_shell_call(tool_name: str, args: dict[str, Any]) -> bool:
@@ -265,7 +435,68 @@ def _serialize_bounded_state(state: dict[str, Any], max_chars: int = MAX_ZONE2_S
             if len(payload) <= max_chars:
                 return payload
 
-    # Step 3: Trim extracted_files / items_status entries if still oversized.
+    # Step 3a: Cleanly compact gui_scope_manifest BEFORE falling back to truncation.
+    # Collapse COMMITTED_VERIFIED / SKIPPED_OUT_OF_SCOPE items into compact ID lists while keeping PENDING items full.
+    gsm = slim.get("gui_scope_manifest")
+    if isinstance(gsm, dict) and gsm:
+        committed_ids: list[str] = []
+        skipped_ids: list[str] = []
+        pending_map: dict[str, Any] = {}
+        for k in sorted(gsm):
+            v = gsm[k]
+            st_u = str(v.get("status", "")).upper() if isinstance(v, dict) else str(v).upper()
+            in_scope = v.get("in_scope") if isinstance(v, dict) else True
+            if st_u in ("COMMITTED", "COMMITTED_VERIFIED", "DONE"):
+                committed_ids.append(str(k))
+            elif st_u in ("SKIPPED", "SKIPPED_OUT_OF_SCOPE") or in_scope is False:
+                skipped_ids.append(str(k))
+            else:
+                pending_map[str(k)] = v
+
+        def _build_compact_gsm(p_map: dict[str, Any], total_pending: int | None = None) -> dict[str, Any]:
+            out_g: dict[str, Any] = {"_total": len(gsm)}
+            if committed_ids:
+                out_g["_committed_verified_ids"] = committed_ids
+            if skipped_ids:
+                out_g["_skipped_out_of_scope_ids"] = skipped_ids
+            if total_pending is not None and total_pending > len(p_map):
+                out_g["_pending_total"] = total_pending
+            out_g["pending"] = p_map
+            return out_g
+
+        slim["gui_scope_manifest"] = _build_compact_gsm(pending_map)
+        payload = json.dumps(slim, ensure_ascii=False, sort_keys=True)
+        if len(payload) <= max_chars:
+            return payload
+
+        # If still oversized, strip verbose evidence/notes from pending entries while keeping decision & status.
+        lean_pending: dict[str, Any] = {}
+        for k, v in pending_map.items():
+            if isinstance(v, dict):
+                lean_pending[k] = {
+                    fk: fv
+                    for fk, fv in v.items()
+                    if fk in ("in_scope", "decision", "reason_code", "status")
+                }
+            else:
+                lean_pending[k] = v
+        slim["gui_scope_manifest"] = _build_compact_gsm(lean_pending)
+        payload = json.dumps(slim, ensure_ascii=False, sort_keys=True)
+        if len(payload) <= max_chars:
+            return payload
+
+        # Cap pending items to first 20 if dozens remain.
+        if len(lean_pending) > 20:
+            p_keys = sorted(lean_pending)[:20]
+            slim["gui_scope_manifest"] = _build_compact_gsm(
+                {k: lean_pending[k] for k in p_keys},
+                total_pending=len(lean_pending),
+            )
+            payload = json.dumps(slim, ensure_ascii=False, sort_keys=True)
+            if len(payload) <= max_chars:
+                return payload
+
+    # Step 3b: Trim extracted_files / items_status entries if still oversized.
     for dict_key in ("extracted_files", "items_status"):
         d = slim.get(dict_key)
         if isinstance(d, dict) and len(d) > 20:
@@ -275,9 +506,19 @@ def _serialize_bounded_state(state: dict[str, Any], max_chars: int = MAX_ZONE2_S
             if len(payload) <= max_chars:
                 return payload
 
-    # Final hard cap preserving valid JSON.
-    wrapped = json.dumps({"_truncated": True, "_preview": payload[: max_chars - 64]}, ensure_ascii=False, sort_keys=True)
-    return wrapped[:max_chars]
+    # Step 4: Guaranteed valid-JSON hard cap (never slice serialized JSON mid-string).
+    hi = min(len(payload), max(0, max_chars - 40))
+    lo = 0
+    best = json.dumps({"_truncated": True, "_preview": ""}, ensure_ascii=False, sort_keys=True)
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand = json.dumps({"_truncated": True, "_preview": payload[:mid]}, ensure_ascii=False, sort_keys=True)
+        if len(cand) <= max_chars:
+            best = cand
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
 
 
 def truncate_newest_turn(raw_history: list[dict[str, Any]], max_chars: int = 4_000) -> bool:
@@ -357,6 +598,7 @@ class MemoryAndLivelockPlane:
         }
         self._bookmark_seq = 0
         self._bookmark_store: dict[str, str] = {}
+        self._silent_bookmark_index: dict[str, str] = {}  # sha256(text) -> bookmark_id for restorable S1 masking
         self._history: deque[_CallRecord] = deque(maxlen=6)
         self._seen_lines: set[str] = set()
         self._state_version = 0
@@ -541,14 +783,20 @@ class MemoryAndLivelockPlane:
         env: BaseEnvironment,
         text: str,
         label: str = "obs",
+        max_inline_chars: int | None = None,
     ) -> str:
+        inline_cap = MAX_INLINE_OBS_CHARS if max_inline_chars is None else max(MAX_INLINE_OBS_CHARS, int(max_inline_chars))
         if len(text) <= MAX_INLINE_OBS_CHARS:
             return text
 
+        # Always persist raw output > MAX_INLINE_OBS_CHARS to /tmp/work/bookmarks/obs_NNN.txt.
+        # When Option B exempts a policy read (MAX_INLINE_OBS_CHARS < len(text) <= inline_cap),
+        # save silently and return full inline text so S1 masking 4 turns later has a guaranteed bookmark fallback!
         self._bookmark_seq += 1
         bm_id = f"obs_{self._bookmark_seq:03d}"
         path = f"{BOOKMARKS_DIR}/{bm_id}.txt"
         self._bookmark_store[bm_id] = text
+        self._silent_bookmark_index[_sha256_hex(text)] = bm_id
         try:
             await upload_text(env, path, text)
         except Exception:
@@ -561,6 +809,8 @@ class MemoryAndLivelockPlane:
             "chars": len(text),
         }
         self._state_version += 1
+        if len(text) <= inline_cap:
+            return text
         head = text[:BOOKMARK_HEAD_CHARS]
         tail = text[-BOOKMARK_TAIL_CHARS:]
         return (
@@ -585,11 +835,17 @@ class MemoryAndLivelockPlane:
         e = max(s, min(s + 300, int(end_line)))
         path = meta["path"]
 
+        ret_cap = (
+            MAX_POLICY_BOOKMARK_RETURN_CHARS
+            if str(meta.get("label") or "") == "policy_read"
+            else MAX_BOOKMARK_RETURN_CHARS
+        )
+
         def _cap_bookmark(text: str) -> str:
-            if len(text) <= MAX_BOOKMARK_RETURN_CHARS:
+            if len(text) <= ret_cap:
                 return text
-            suffix = f"\n...[TRUNCATED AT {MAX_BOOKMARK_RETURN_CHARS} CHARS: bookmark '{bookmark_id}', path={path}]..."
-            return text[: max(0, MAX_BOOKMARK_RETURN_CHARS - len(suffix))] + suffix
+            suffix = f"\n...[TRUNCATED AT {ret_cap} CHARS: bookmark '{bookmark_id}', path={path}]..."
+            return text[: max(0, ret_cap - len(suffix))] + suffix
 
         cached = self._bookmark_store.get(bookmark_id)
         if cached is not None:
@@ -611,6 +867,28 @@ class MemoryAndLivelockPlane:
         self._force_compact = True
         return self.window_turns
 
+    def compact_to_recent(self, raw_history: list[dict[str, Any]], keep_recent_turns: int = 4) -> bool:
+        """S2 epoch checkpoint compaction: summarize turns older than `keep_recent_turns` into _compacted_digest."""
+        turns = _group_turns(raw_history)
+        if len(turns) <= keep_recent_turns:
+            return False
+        new_cut = max(self._compacted_up_to_turn, len(turns) - keep_recent_turns)
+        if new_cut <= self._compacted_up_to_turn:
+            return False
+        newly_evicted = turns[self._compacted_up_to_turn : new_cut]
+        new_lines = [
+            ln
+            for i, g in enumerate(newly_evicted, start=self._compacted_up_to_turn + 1)
+            if (ln := _compact_turn_summary(i, g))
+        ]
+        if new_lines:
+            combined = (self._compacted_digest + "\n" if self._compacted_digest else "") + "\n".join(new_lines)
+            if len(combined) > MAX_COMPACT_DIGEST_CHARS:
+                combined = "...[older turns omitted]...\n" + combined[-MAX_COMPACT_DIGEST_CHARS:]
+            self._compacted_digest = combined
+        self._compacted_up_to_turn = new_cut
+        return True
+
     def build_messages(
         self,
         *,
@@ -618,13 +896,14 @@ class MemoryAndLivelockPlane:
         pinned_task_block: str,
         raw_history: list[dict[str, Any]],
         extra_notice: str | None = None,
+        window_turns_override: int | None = None,
     ) -> list[dict[str, Any]]:
-        """Assemble prefix-stable 3-zone messages: Zone 1 -> Zone 3 (compacted) -> Zone 2 (bounded <=4K)."""
-        messages: list[dict[str, Any]] = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": pinned_task_block},
-        ]
+        """Assemble prefix-stable 3-zone messages with ZERO user -> user adjacency.
 
+        Zone 1 (system + pinned task block + optional embedded <epoch_checkpoint>) ->
+        Zone 3 (active TurnGroups) ->
+        Zone 2 (bounded delta state + control notice, merged if previous message is role='user').
+        """
         turns = _group_turns(raw_history)
         if len(turns) < self._compacted_up_to_turn:
             self._compacted_up_to_turn = 0
@@ -652,8 +931,28 @@ class MemoryAndLivelockPlane:
                     self._compacted_digest = combined
                 self._compacted_up_to_turn = new_cut
 
+        # Embed S2 <epoch_checkpoint> cleanly at the end of messages[1] (zero user -> user adjacency!).
+        pinned_with_checkpoint = pinned_task_block
+        if self._compacted_digest:
+            pinned_with_checkpoint = (
+                f"{pinned_task_block}\n\n"
+                f"<epoch_checkpoint compacted_turns=\"{self._compacted_up_to_turn}\">\n"
+                f"{self._compacted_digest}\n"
+                f"</epoch_checkpoint>"
+            )
+
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": pinned_with_checkpoint},
+        ]
+
         active_turns = turns[self._compacted_up_to_turn :]
-        while active_turns and active_turns[0][0].get("role") == "tool":
+        # Per-turn non-destructive window cap (e.g. S3 guard on transient xhigh max_tokens=20480 spikes)
+        # without permanently ratcheting self.window_turns or mutating _compacted_up_to_turn.
+        if window_turns_override is not None and len(active_turns) > max(2, int(window_turns_override)):
+            active_turns = active_turns[-max(2, int(window_turns_override)) :]
+        # Never leave an orphaned leading tool or user (GUI frame) turn directly after messages[1] (role='user').
+        while active_turns and active_turns[0][0].get("role") in ("tool", "user"):
             active_turns = active_turns[1:]
 
         # Keep at most the latest 2 screenshots on GUI tasks (1 on non-GUI) to bound vision tokens.
@@ -701,9 +1000,20 @@ class MemoryAndLivelockPlane:
                             cloned["content"][:MAX_HISTORY_TOOL_CHARS]
                             + f"\n...[TRUNCATED IN HISTORY: {orig_len} chars -> {MAX_HISTORY_TOOL_CHARS} chars]..."
                         )
-                messages.append(cloned)
+                if cloned.get("role") == "user" and messages and messages[-1].get("role") == "user":
+                    prev_c = messages[-1].get("content")
+                    cur_c = cloned.get("content")
+                    if isinstance(prev_c, str) and isinstance(cur_c, str):
+                        messages[-1]["content"] = f"{prev_c}\n\n{cur_c}"
+                    else:
+                        prev_parts = [{"type": "text", "text": prev_c}] if isinstance(prev_c, str) else list(prev_c or [])
+                        cur_parts = [{"type": "text", "text": cur_c}] if isinstance(cur_c, str) else list(cur_c or [])
+                        messages[-1]["content"] = prev_parts + cur_parts
+                else:
+                    messages.append(cloned)
 
-        # Zone 2: Bounded mutable state (sort_keys=True, <= 4,000 chars) + digest + notice.
+        # Zone 2: Bounded mutable state (sort_keys=True, <= 4,000 chars) + control notice.
+        # Merge into trailing user message if messages[-1] is already role='user' (zero user -> user adjacency!).
         compact_state = {k: v for k, v in self.state.items() if v}
         zone2_parts: list[str] = []
         if self.is_gui or compact_state:
@@ -712,12 +1022,18 @@ class MemoryAndLivelockPlane:
             zone2_parts.append(
                 f"### CURRENT DELTA STATE (authoritative, {STATE_PATH})\n```json\n{state_payload}\n```"
             )
-        if self._compacted_digest:
-            zone2_parts.append(f"### COMPACTED EARLIER TURNS\n{self._compacted_digest}")
         if extra_notice:
             zone2_parts.append(f"### CONTROL NOTICE\n{extra_notice}")
-        zone2 = "\n\n".join(zone2_parts) if zone2_parts else "### STATE\n{}"
-        messages.append({"role": "user", "content": zone2})
+        if zone2_parts:
+            zone2 = "\n\n".join(zone2_parts)
+            if messages and messages[-1].get("role") == "user":
+                prev_content = messages[-1].get("content")
+                if isinstance(prev_content, list):
+                    prev_content.append({"type": "text", "text": zone2})
+                else:
+                    messages[-1]["content"] = f"{prev_content}\n\n{zone2}"
+            else:
+                messages.append({"role": "user", "content": zone2})
         return messages
 
     def record_and_check(
@@ -750,7 +1066,7 @@ class MemoryAndLivelockPlane:
                 next_hint = (
                     "Extract the needed facts into update_state or move to the next step instead of re-reading."
                     if self.is_gui
-                    else "Save extracted facts to /tmp/work/extracted/ or call compile_policy_solver instead of re-reading."
+                    else "Save extracted facts to /tmp/work/extracted/, write /tmp/work/solver.py, or call submit_action_plan instead of re-reading."
                 )
                 alert = (
                     f"LIVELOCK ALERT: '{tool_name}' was repeated with identical arguments "
@@ -794,7 +1110,7 @@ class MemoryAndLivelockPlane:
                 alert = (
                     "LIVELOCK ALERT: >=2 [READ CACHE HIT]/[DEDUP CACHE HIT] returns in the last 4 turns. "
                     "Stop re-reading cached data; reuse earlier output, inspect a new source, "
-                    "or proceed to compile_policy_solver / submit_action_plan."
+                    "or proceed to /tmp/work/solver.py / submit_action_plan."
                 )
 
         if alert is None and len(self._history) >= 3:

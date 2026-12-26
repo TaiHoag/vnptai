@@ -45,7 +45,12 @@ from .control_plane.guards import (
 )
 from .control_plane.memory import (
     MemoryAndLivelockPlane,
+    POLICY_INLINE_OBS_CHARS,
+    S1_INPUT_THRESHOLD_TOK,
+    S1_MIN_RECLAIM_TOK,
+    S2_INPUT_THRESHOLD_TOK,
     estimate_prompt_tokens,
+    mask_old_observations_batch,
     truncate_newest_turn,
 )
 from .control_plane.router import DecisionRouter, RecoveryDecision, RouteDecision
@@ -65,7 +70,7 @@ from .stages.post_audit import (
 )
 from .stages.prober import EnvManifest, run_prober
 from .stages.verifier_gate import PreCommitGate, hash_staged_dir
-from .stages.vision_batch import run_batch_inspect_documents
+from .stages.vision_batch import parse_pages, run_batch_inspect_documents
 
 _INFRA_PASSTHROUGH = (
     ServiceUnavailableError,
@@ -103,6 +108,40 @@ _ZERO_PROCESSED_RE = re.compile(
 def _is_cacheable_readonly_cmd(cmd: str) -> bool:
     stripped = (cmd or "").strip()
     return bool(stripped and not _NON_CACHEABLE_CMD_RE.search(stripped))
+
+
+def _is_policy_path(path: str, manifest: EnvManifest) -> bool:
+    p = (path or "").strip()
+    if not p:
+        return False
+    if p == "/tmp/work/policy_docs.json":
+        return True
+    if p.startswith("/tmp/work/extracted/") and p.lower().endswith((".txt", ".md")):
+        return True
+    for doc in manifest.policy_docs or []:
+        if isinstance(doc, dict):
+            for key in ("saved_path", "path"):
+                val = str(doc.get(key) or "").strip()
+                if val and val == p:
+                    return True
+    return False
+
+
+def _is_policy_read_cmd(cmd: str, manifest: EnvManifest) -> bool:
+    stripped = (cmd or "").strip()
+    if not stripped or not _is_cacheable_readonly_cmd(stripped):
+        return False
+    if "/tmp/work/policy_docs.json" in stripped:
+        return True
+    if "/tmp/work/extracted/" in stripped and (".txt" in stripped.lower() or ".md" in stripped.lower()):
+        return True
+    for doc in manifest.policy_docs or []:
+        if isinstance(doc, dict):
+            for key in ("saved_path", "path"):
+                val = str(doc.get(key) or "").strip()
+                if val and val in stripped:
+                    return True
+    return False
 
 
 class VNPTAgentOptions(AgentOptions):
@@ -224,6 +263,7 @@ class VNPTTrack2Agent(BaseAgent):
         page: int,
         use_pro: bool,
         memory: MemoryAndLivelockPlane,
+        governor: BudgetAndTimeGovernor | None = None,
         parent_step_id: int | None = None,
         parent_tool_call_id: str | None = None,
     ) -> tuple[str, str]:
@@ -284,7 +324,8 @@ class VNPTTrack2Agent(BaseAgent):
                     "You are a precision visual document analyst. Read visible text, digits, written-in-words amounts, "
                     "dates, red stamps/seals, signatures, strikethroughs, and ✓/✗ checkmarks literally. "
                     "Verify arithmetic if line items and totals appear. Report uncertainty explicitly. "
-                    "Return concise structured extraction (exact numbers, dates, stamps, totals in compact JSON or bullets)."
+                    "Return concise structured extraction (exact numbers, dates, stamps, totals in compact JSON or bullets). "
+                    "Set `needs_pro_escalation: true` if handwriting, red stamps, strikethroughs, blurry digits, or dense tables require high-precision verification."
                 ),
             },
             {
@@ -305,6 +346,20 @@ class VNPTTrack2Agent(BaseAgent):
                 parent_step_id=parent_step_id,
                 parent_tool_call_id=parent_tool_call_id,
             )
+            # When leaf v-swift explicitly flags hard handwriting/stamps/strikethroughs/blurry digits,
+            # auto-escalate once to v-pro (medium) for authoritative extraction.
+            if tier == "v-swift" and re.search(r'"?needs_pro_escalation"?\s*[:=]\s*true\b', res.content or "", flags=re.I):
+                if governor is not None:
+                    governor.inspect_image_escalations += 1
+                res = await dispatcher.complete(
+                    tier="v-pro",
+                    messages=vis_messages,
+                    reasoning_effort="medium",
+                    max_tokens=8192,
+                    log_subcall_stage="vision_inspect_pro_escalate",
+                    parent_step_id=parent_step_id,
+                    parent_tool_call_id=parent_tool_call_id,
+                )
         except openai.BadRequestError as exc:
             err_msg = str(exc)
             if tier == "v-pro":
@@ -388,6 +443,7 @@ class VNPTTrack2Agent(BaseAgent):
         ls: _LoopState,
         cmd: str,
         timeout_sec: int = 90,
+        force_policy_read: bool = False,
     ) -> _ToolOutcome:
         guard_err = check_shell_command(
             cmd,
@@ -472,7 +528,13 @@ class VNPTTrack2Agent(BaseAgent):
             obs = dedup_obs
         else:
             bm_before = memory._bookmark_seq
-            obs = await memory.store_observation(env, raw_out, label="run_shell")
+            is_pol_read = force_policy_read or _is_policy_read_cmd(cmd, ls.manifest)
+            obs = await memory.store_observation(
+                env,
+                raw_out,
+                label="policy_read" if is_pol_read else "run_shell",
+                max_inline_chars=POLICY_INLINE_OBS_CHARS if is_pol_read else None,
+            )
             bm_id = f"obs_{memory._bookmark_seq:03d}" if memory._bookmark_seq > bm_before else ""
             if bm_id:
                 memory.register_obs_bookmark(raw_out, ls.step_idx, bm_id)
@@ -985,6 +1047,7 @@ class VNPTTrack2Agent(BaseAgent):
 
             static_tools = build_base_tools(manifest.is_gui)
             trajectory.tool_definitions = static_tools
+            base_window_turns = memory.window_turns
 
             trajectory.add_message_step(
                 source="system",
@@ -1092,14 +1155,64 @@ class VNPTTrack2Agent(BaseAgent):
                     raw_history=raw_history,
                     extra_notice=pending_notice,
                 )
-                # Pre-call 64K context guard (prevents HTTP 400 overflow loops proactively!).
+                # Reversible 3-stage S1/S2/S3 context ladder using exact BPE tokens (never permanently ratchets window_turns to 2!):
+                # - S1 (input >= 22K & reclaimable_obs >= 6K): single-batch observation masking of tool outputs older than last 4 turns.
+                # - S2 (input >= 32K after S1): embed <epoch_checkpoint> at end of messages[1], keeping last 4 atomic TurnGroups.
+                # - S3 (input + turn_max_tokens >= 54K): turn-local max_tokens step-down (20480 -> 12288 -> 8192) and/or turn-local
+                #   window_turns_override down to 2 without permanently mutating memory.window_turns!
+                est_input_tok = estimate_prompt_tokens(messages, tools=static_tools, max_tokens=0)
+                if est_input_tok <= 20_000 and memory.window_turns < base_window_turns:
+                    memory.window_turns = min(base_window_turns, memory.window_turns + 2)
+                    messages = memory.build_messages(
+                        system_prompt=system_prompt,
+                        pinned_task_block=pinned_task_block,
+                        raw_history=raw_history,
+                        extra_notice=pending_notice,
+                    )
+                    est_input_tok = estimate_prompt_tokens(messages, tools=static_tools, max_tokens=0)
+
+                if est_input_tok >= S1_INPUT_THRESHOLD_TOK:
+                    did_mask, reclaimed_tok = mask_old_observations_batch(
+                        raw_history,
+                        keep_recent_turns=4,
+                        min_reclaim_tokens=S1_MIN_RECLAIM_TOK,
+                        bookmark_lookup=memory._silent_bookmark_index,
+                    )
+                    if did_mask:
+                        governor.s1_mask_count += 1
+                        governor.s1_reclaimed_tokens += int(reclaimed_tok)
+                        messages = memory.build_messages(
+                            system_prompt=system_prompt,
+                            pinned_task_block=pinned_task_block,
+                            raw_history=raw_history,
+                            extra_notice=pending_notice,
+                        )
+                        est_input_tok = estimate_prompt_tokens(messages, tools=static_tools, max_tokens=0)
+
+                if est_input_tok >= S2_INPUT_THRESHOLD_TOK:
+                    if memory.compact_to_recent(raw_history, keep_recent_turns=4):
+                        governor.s2_compact_count += 1
+                        messages = memory.build_messages(
+                            system_prompt=system_prompt,
+                            pinned_task_block=pinned_task_block,
+                            raw_history=raw_history,
+                            extra_notice=pending_notice,
+                        )
+                        est_input_tok = estimate_prompt_tokens(messages, tools=static_tools, max_tokens=0)
+
+                eff_window_override: int | None = None
+                s3_triggered_this_turn = False
                 for _shrink_try in range(4):
-                    est_tokens = estimate_prompt_tokens(messages, tools=static_tools, max_tokens=turn_max_tokens)
+                    est_tokens = est_input_tok + turn_max_tokens
                     if est_tokens <= 54_000:
                         break
-                    if memory.window_turns > 2:
-                        memory.window_turns = max(2, memory.window_turns - 2)
-                        memory._force_compact = True
+                    s3_triggered_this_turn = True
+                    if turn_max_tokens > 8_192:
+                        turn_max_tokens = 12_288 if turn_max_tokens > 12_288 else 8_192
+                        continue
+                    cur_eff = memory.window_turns if eff_window_override is None else eff_window_override
+                    if cur_eff > 2:
+                        eff_window_override = max(2, cur_eff - 2)
                     else:
                         truncate_newest_turn(raw_history, max_chars=3500)
                     messages = memory.build_messages(
@@ -1107,7 +1220,11 @@ class VNPTTrack2Agent(BaseAgent):
                         pinned_task_block=pinned_task_block,
                         raw_history=raw_history,
                         extra_notice=pending_notice,
+                        window_turns_override=eff_window_override,
                     )
+                    est_input_tok = estimate_prompt_tokens(messages, tools=static_tools, max_tokens=0)
+                if s3_triggered_this_turn:
+                    governor.s3_guard_count += 1
                 approx_chars = estimate_prompt_chars(messages)
                 pending_notice = None
                 prev_livelock_alert = None
@@ -1230,8 +1347,9 @@ class VNPTTrack2Agent(BaseAgent):
                                     question=str(a_item.get("question", "Describe all visible text, numbers, dates, stamps, and totals.")),
                                     box=str(a_item.get("box", "")),
                                     page=int(a_item.get("page", 1)),
-                                    use_pro=bool(a_item.get("use_pro", True)),
+                                    use_pro=bool(a_item.get("use_pro", False)),
                                     memory=memory,
+                                    governor=governor,
                                     parent_step_id=parent_step_id,
                                     parent_tool_call_id=tc_item["id"],
                                 )
@@ -1273,8 +1391,9 @@ class VNPTTrack2Agent(BaseAgent):
                                 question=str(args.get("question", "")),
                                 box=str(args.get("box", "")),
                                 page=int(args.get("page", 1) or 1),
-                                use_pro=bool(args.get("use_pro", True)),
+                                use_pro=bool(args.get("use_pro", False)),
                                 memory=memory,
+                                governor=governor,
                                 parent_step_id=parent_step_id,
                                 parent_tool_call_id=call_id,
                             )
@@ -1285,14 +1404,8 @@ class VNPTTrack2Agent(BaseAgent):
                             outcome = _ToolOutcome(obs=f"ERROR: inspect_image failed ({type(exc).__name__}: {str(exc)[:200]})", had_error=True)
                     elif fn_name == "batch_inspect_documents":
                         try:
-                            max_pp = int(args.get("max_pages_per_pdf", 8) or 8)
-                            pages_arg = str(args.get("pages") or "").strip()
-                            if pages_arg and "-" in pages_arg:
-                                parts = pages_arg.split("-", 1)
-                                if parts[0].strip().isdigit() and parts[1].strip().isdigit():
-                                    max_pp = max(1, int(parts[1].strip()) - int(parts[0].strip()) + 1)
-                            elif pages_arg.isdigit():
-                                max_pp = max(1, int(pages_arg))
+                            default_pp = int(args.get("max_pages_per_pdf", 8) or 8)
+                            first_pg, max_pp = parse_pages(args.get("pages"), default_max=default_pp)
                             bres = await run_batch_inspect_documents(
                                 env=environment,
                                 dispatcher=dispatcher,
@@ -1301,6 +1414,7 @@ class VNPTTrack2Agent(BaseAgent):
                                 paths=list(args.get("paths") or []),
                                 extraction_prompt=str(args.get("question") or args.get("extraction_prompt") or "Extract key fields, dates, IDs, stamps, and totals."),
                                 max_pages_per_pdf=max_pp,
+                                first_page=first_pg,
                                 escalate_patterns=args.get("escalate_patterns"),
                                 escalate_pro=bool(args.get("escalate_pro", True)),
                                 parent_step_id=parent_step_id,
@@ -1352,16 +1466,23 @@ class VNPTTrack2Agent(BaseAgent):
                             governor.termination_reason = "finish_task"
                             outcome = _ToolOutcome(obs=f"Finishing task. Summary: {args.get('summary', '')}", is_mutation=True, exit_code=0)
                     elif fn_name == "read_file":
-                        # Graceful alias when v-pro reflexively invokes read_file (avoids a wasted unknown-tool turn).
                         rpath = str(args.get("path") or args.get("file_path") or "").strip()
                         if not rpath:
                             outcome = _ToolOutcome(obs="ERROR: read_file requires 'path' (or use run_shell).", had_error=True)
                         else:
+                            is_pol_file = _is_policy_path(rpath, ls.manifest)
                             s_line = max(1, int(args.get("start_line") or 1))
-                            e_line = int(args.get("end_line") or (s_line + 199))
+                            default_span = 499 if is_pol_file else 199
+                            e_line = int(args.get("end_line") or (s_line + default_span))
                             cmd_rf = f"sed -n '{s_line},{e_line}p' {shlex.quote(rpath)}"
                             outcome = await self._exec_shell_tool(
-                                env=environment, memory=memory, governor=governor, ls=ls, cmd=cmd_rf, timeout_sec=15
+                                env=environment,
+                                memory=memory,
+                                governor=governor,
+                                ls=ls,
+                                cmd=cmd_rf,
+                                timeout_sec=15,
+                                force_policy_read=is_pol_file,
                             )
                     else:
                         outcome = _ToolOutcome(obs=f"ERROR: Unknown tool '{fn_name}'.", had_error=True)
@@ -1388,7 +1509,7 @@ class VNPTTrack2Agent(BaseAgent):
                             livelock_hit = alert
                             if not str(alert).startswith("BATCHING NUDGE"):
                                 governor.livelock_count += 1
-                            obs = f"{obs}\n\n{alert}"
+                            # Keep livelock alerts ephemeral in Zone 2 CONTROL NOTICE only (never duplicate into raw_history).
 
                     trajectory.append_step_observation(
                         parent_step_id,

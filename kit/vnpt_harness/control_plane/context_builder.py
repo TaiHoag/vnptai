@@ -51,49 +51,37 @@ def _is_priority_file(entry: dict[str, Any]) -> bool:
     return any(h in name for h in _PRIORITY_NAME_HINTS)
 
 
-def _format_portal_map_section(portal_map: list[Any], max_chars: int = 3_200) -> str:
-    """Render a compact pre-fetched portal map section capped at max_chars."""
+def _format_portal_map_section(portal_map: list[Any], max_chars: int = 1_800) -> str:
+    """Render a compact pre-fetched portal map prioritizing critical structural fields over nav/preview.
+
+    Always preserves url, final_url, saved_html/saved_json, forms, api_endpoints, and attachments across
+    every portal entry; trims low-value text_preview and redundant pagination nav links first when tight.
+    """
     header = (
         "### PRE-FETCHED PORTAL MAP (`/tmp/work/portal_map.json`)\n"
-        "_Workspace dirs (`/tmp/work/extracted`, `/tmp/work/staged_output`) and landing pages are already ready — "
+        "_Workspace dirs (`/tmp/work/extracted`, `/tmp/work/staged_output`) and landing pages are ready — "
         "do NOT waste turns on `mkdir -p`, `ls`, or `cat /app/.session`._\n"
     )
     entries = [e for e in portal_map if isinstance(e, dict)]
     if not entries:
         return header[:max_chars]
 
-    lines: list[str] = [header]
-    used = len(header)
-    per_entry_preview = max(120, min(360, (max_chars - used) // max(1, len(entries)) // 2))
-
+    # Phase 1: Build must-keep structural core + optional nav/preview per portal entry.
+    parsed_entries: list[tuple[list[str], str, str]] = []
     for entry in entries:
         url = str(entry.get("url") or "").strip()
         final_url = str(entry.get("final_url") or "").strip()
         status = entry.get("status")
         ok = entry.get("ok")
-        title = " ".join(str(entry.get("title") or "").split())[:100]
+        title = " ".join(str(entry.get("title") or "").split())[:80]
         saved_html = str(entry.get("saved_html") or "").strip()
         saved_json = str(entry.get("saved_json") or "").strip()
         url_label = f"{url} -> {final_url}" if (final_url and final_url != url) else (url or final_url or "(unknown)")
-        chunk_lines = [f"- **{url_label}** (status={status}, ok={ok}" + (f", title={title!r})" if title else ")")]
+        core: list[str] = [f"- **{url_label}** (status={status}, ok={ok}" + (f", title={title!r})" if title else ")")]
         if saved_html:
-            chunk_lines.append(f"  - saved_html: {saved_html}")
+            core.append(f"  - saved_html: {saved_html}")
         if saved_json:
-            chunk_lines.append(f"  - saved_json: {saved_json}")
-
-        raw_links = entry.get("links") or []
-        if isinstance(raw_links, list) and raw_links:
-            fmt_links: list[str] = []
-            for lk in raw_links[:14]:
-                if isinstance(lk, dict):
-                    href = str(lk.get("href") or "").strip()
-                    txt = " ".join(str(lk.get("text") or "").split())[:40]
-                    if href:
-                        fmt_links.append(f"{txt} ({href})" if txt and txt != href else href)
-                elif lk:
-                    fmt_links.append(str(lk).strip()[:60])
-            if fmt_links:
-                chunk_lines.append("  - nav: " + ", ".join(fmt_links))
+            core.append(f"  - saved_json: {saved_json}")
 
         raw_forms = entry.get("forms") or []
         if isinstance(raw_forms, list) and raw_forms:
@@ -110,13 +98,13 @@ def _format_portal_map_section(portal_map: list[Any], max_chars: int = 3_200) ->
                     in_names = [n for n in in_names if n]
                     fmt_forms.append(f"{method} {action}" + (f" [{', '.join(in_names)}]" if in_names else ""))
             if fmt_forms:
-                chunk_lines.append("  - forms: " + "; ".join(fmt_forms))
+                core.append("  - forms: " + "; ".join(fmt_forms))
 
         raw_apis = entry.get("api_endpoints") or []
         if isinstance(raw_apis, list) and raw_apis:
             apis = [str(a).strip() for a in raw_apis[:8] if a]
             if apis:
-                chunk_lines.append("  - api: " + ", ".join(apis))
+                core.append("  - api: " + ", ".join(apis))
 
         raw_atts = entry.get("attachments") or []
         if isinstance(raw_atts, list) and raw_atts:
@@ -130,24 +118,75 @@ def _format_portal_map_section(portal_map: list[Any], max_chars: int = 3_200) ->
                 elif att:
                     fmt_atts.append(str(att).strip()[:80])
             if fmt_atts:
-                chunk_lines.append("  - attachments: " + ", ".join(fmt_atts))
+                core.append("  - attachments: " + ", ".join(fmt_atts))
 
-        preview = " ".join(str(entry.get("text_preview") or "").split())
-        if preview:
-            if len(preview) > per_entry_preview:
-                preview = preview[: per_entry_preview - 3].rstrip() + "..."
-            chunk_lines.append(f"  - preview: {preview}")
+        nav_line = ""
+        raw_links = entry.get("links") or []
+        if isinstance(raw_links, list) and raw_links:
+            fmt_links: list[str] = []
+            seen_hrefs: set[str] = set()
+            for lk in raw_links:
+                if isinstance(lk, dict):
+                    href = str(lk.get("href") or "").strip()
+                    txt = " ".join(str(lk.get("text") or "").split())[:32]
+                    if href and href not in seen_hrefs:
+                        seen_hrefs.add(href)
+                        fmt_links.append(f"{txt} ({href})" if txt and txt != href else href)
+                elif lk:
+                    s_lk = str(lk).strip()[:60]
+                    if s_lk and s_lk not in seen_hrefs:
+                        seen_hrefs.add(s_lk)
+                        fmt_links.append(s_lk)
+                if len(fmt_links) >= 10:
+                    break
+            if fmt_links:
+                nav_line = "  - nav: " + ", ".join(fmt_links)
 
-        chunk = "\n".join(chunk_lines) + "\n"
-        if used + len(chunk) > max_chars:
-            rem = max_chars - used
-            if rem > 40:
-                lines.append(chunk[: rem - 4].rstrip() + "...\n")
-            break
-        lines.append(chunk)
-        used += len(chunk)
+        preview_text = " ".join(str(entry.get("text_preview") or "").split())
+        parsed_entries.append((core, nav_line, preview_text))
 
-    rendered = "".join(lines).rstrip("\n")
+    # Phase 2: Reserve space for ALL entries' critical core fields first, then allocate surplus to nav -> preview.
+    core_blocks = ["\n".join(core) for core, _, _ in parsed_entries]
+    core_total = len(header) + sum(len(cb) + 1 for cb in core_blocks)
+    surplus = max(0, max_chars - core_total)
+
+    nav_budget_per = surplus // max(1, len(parsed_entries)) if surplus > 0 else 0
+    chosen_navs: list[str] = []
+    nav_used = 0
+    for _, nav_line, _ in parsed_entries:
+        if nav_line and nav_budget_per >= 40:
+            trimmed_nav = nav_line if len(nav_line) <= nav_budget_per else (nav_line[: nav_budget_per - 3].rstrip(", ") + "...")
+            if nav_used + len(trimmed_nav) + 1 <= surplus:
+                chosen_navs.append(trimmed_nav)
+                nav_used += len(trimmed_nav) + 1
+                continue
+        chosen_navs.append("")
+
+    rem_after_nav = max(0, surplus - nav_used)
+    prev_budget_per = min(220, rem_after_nav // max(1, len(parsed_entries))) if rem_after_nav > 0 else 0
+    chosen_prevs: list[str] = []
+    prev_used = 0
+    for _, _, ptxt in parsed_entries:
+        if ptxt and prev_budget_per >= 48:
+            max_p = prev_budget_per - 14
+            snip = ptxt if len(ptxt) <= max_p else (ptxt[: max_p - 3].rstrip() + "...")
+            pline = f"  - preview: {snip}"
+            if prev_used + len(pline) + 1 <= rem_after_nav:
+                chosen_prevs.append(pline)
+                prev_used += len(pline) + 1
+                continue
+        chosen_prevs.append("")
+
+    out_chunks: list[str] = [header]
+    for cb, nl, pl in zip(core_blocks, chosen_navs, chosen_prevs):
+        parts = [cb]
+        if nl:
+            parts.append(nl)
+        if pl:
+            parts.append(pl)
+        out_chunks.append("\n".join(parts) + "\n")
+
+    rendered = "".join(out_chunks).rstrip("\n")
     if len(rendered) > max_chars:
         rendered = rendered[: max_chars - 3].rstrip() + "..."
     return rendered
@@ -177,12 +216,15 @@ def build_system_prompt(
 
     dirs_note = ", ".join(manifest.input_dirs) if manifest.input_dirs else "/app/files/"
     helper_cheatsheet = (
-        "Pre-deployed pure-stdlib helpers in `/tmp/work/extract.py` (use instead of slow loops or missing packages):\n"
-        "- `fetch-pages --urls-json '[...]' --workers 8 --parse-html --out-dir /tmp/work/extracted` (fast concurrent authenticated crawl)\n"
-        "- `fetch-file <url> --out /tmp/work/extracted/<name>` (download email/portal attachments cleanly)\n"
-        "- `xlsx-dump <file.xlsx>` (rows have `row['cols']['A']` AND `row['cells']['A2']`)\n"
-        "- `xlsx-patch <src.xlsx> <dst.xlsx> --updates-file <updates.json>` (edits templates preserving styles/formulas — NEVER hack XLSX XML with zipfile)\n"
-        "- `docx-text <file.docx>` | `xml-dump <file.xml>` | `hex-dump <legacy_file>` | `pdf-pages <file.pdf> --dpi 180 --pages 1-5`"
+        ""
+        if manifest.is_gui
+        else (
+            "Stdlib helpers in `/tmp/work/extract.py`: "
+            "`fetch-pages --urls-json '[...]' --workers 8 --parse-html --out-dir /tmp/work/extracted` | "
+            "`fetch-file <url> --out <dst>` | `xlsx-dump <f>` | "
+            "`xlsx-patch <src> <dst> --updates-file <u.json>` (NEVER hack XLSX XML via zipfile) | "
+            "`docx-text <f>` | `xml-dump <f>` | `hex-dump <f>`"
+        )
     )
 
     if manifest.is_gui:
@@ -239,11 +281,12 @@ def build_system_prompt(
     if card_blocks:
         cards_block = "\nModality Notes:\n" + "\n".join(card_blocks)
 
+    helper_section = f"\n\n{helper_cheatsheet}" if helper_cheatsheet else ""
     return (
         "You are an autonomous principal engineer inside a Docker container (VNPT AI Hackathon 2026 Track 2).\n"
         "Accuracy and consistency are paramount: verify every clause, edge case, and calculation in code; emit tool calls directly without narrative fluff.\n\n"
-        f"{workflow_rules}\n\n"
-        f"{helper_cheatsheet}\n\n"
+        f"{workflow_rules}"
+        f"{helper_section}\n\n"
         f"{route_line}"
         f"{checks_block}"
         f"{cards_block}"
@@ -255,7 +298,7 @@ def _sort_policy_docs_chronological(docs: list[dict[str, Any]]) -> list[dict[str
     def _key(doc: dict[str, Any]) -> tuple[int, int, str]:
         path = str(doc.get("path") or "").lower()
         hints = doc.get("override_hints") or []
-        dates = doc.get("dates") or []
+        dates = doc.get("detected_dates") or doc.get("dates") or []
         is_ovr = 0 if (hints or any(k in path for k in ("bo_sung", "phu_luc", "addendum", "override", "errata", "dinh_chinh", "dieu_chinh"))) else 1
         date_rank = 0
         if dates:
@@ -278,6 +321,7 @@ def format_manifest_block(instruction: str, manifest: EnvManifest) -> str:
     image_inputs: list[str] = []
     legacy_inputs: list[dict[str, Any]] = []
 
+    scanned_set = set(scanned_pdfs)
     for entry in input_files:
         path = str(entry.get("path", "")).strip()
         if not path:
@@ -290,23 +334,22 @@ def format_manifest_block(instruction: str, manifest: EnvManifest) -> str:
             image_inputs.append(path)
         if entry.get("encoding") == "legacy_non_utf8":
             legacy_inputs.append(entry)
+        # Deduplicate visual paths: images and scanned PDFs are listed once under VISUAL / SCANNED DOCUMENT INPUTS.
+        if ext in _IMAGE_EXTS or path in scanned_set or entry.get("scanned_pdf"):
+            continue
         if _is_priority_file(entry):
             tags: list[str] = []
-            if entry.get("scanned_pdf"):
-                tags.append("SCANNED")
             if entry.get("encoding") == "legacy_non_utf8":
                 tags.append("LEGACY_ENC")
             if ext in (".xml", ".docx", ".xlsx", ".xls", ".pdf"):
                 tags.append(ext.lstrip(".").upper())
-            if ext in _IMAGE_EXTS:
-                tags.append("IMAGE")
             tag_str = f" [{','.join(tags)}]" if tags else ""
             priority_docs.append(f"{path}{tag_str}")
 
-    dir_summary = {
-        d: {"count": dir_counts[d], "exts": dict(sorted(ext_by_dir[d].items()))}
-        for d in sorted(dir_counts)
-    }
+    dir_summary = {d: dict(sorted(ext_by_dir[d].items())) for d in sorted(dir_counts)}
+    caps = manifest.capabilities or {}
+    installed_py = sorted(k for k, v in (caps.get("python") or {}).items() if v)
+    installed_cli = sorted(k for k, v in (caps.get("cli") or {}).items() if v)
 
     compact: dict[str, Any] = {
         "topology": manifest.topology,
@@ -314,28 +357,31 @@ def format_manifest_block(instruction: str, manifest: EnvManifest) -> str:
         "has_session_cookie": manifest.has_session_cookie,
         "input_dirs": manifest.input_dirs,
         "total_input_files": len(input_files),
-        "input_hash_count": manifest.input_hash_count,
-        "directory_summary": dir_summary,
-        "scanned_pdf_count": len(scanned_pdfs),
-        "image_count": len(image_inputs),
+        "dirs": dir_summary,
         "requires_output_files": manifest.requires_output_files,
-        "existing_outputs": manifest.existing_outputs,
-        "capabilities": manifest.capabilities,
-        "full_manifest_path": "/tmp/work/manifest.json",
+        "py_pkgs": installed_py,
+        "cli_tools": installed_cli,
+        "manifest_json": "/tmp/work/manifest.json",
     }
+    if scanned_pdfs:
+        compact["scanned_pdf_count"] = len(scanned_pdfs)
+    if image_inputs:
+        compact["image_count"] = len(image_inputs)
+    if manifest.existing_outputs:
+        compact["existing_outputs"] = manifest.existing_outputs
+
     block = (
         f"### TASK INSTRUCTION\n{instruction.strip()}\n\n"
-        f"### STAGE 1 ENVIRONMENT MANIFEST\n```json\n{json.dumps(compact, ensure_ascii=False, indent=2)}\n```\n"
-        "_Full file-by-file inventory is at `/tmp/work/manifest.json`._\n\n"
+        f"### STAGE 1 ENVIRONMENT MANIFEST\n```json\n{json.dumps(compact, ensure_ascii=False, sort_keys=True)}\n```\n\n"
     )
 
     portal_map = getattr(manifest, "portal_map", None)
     if portal_map:
-        block += _format_portal_map_section(list(portal_map), max_chars=3_200) + "\n\n"
+        block += _format_portal_map_section(list(portal_map), max_chars=1_800) + "\n\n"
 
     if priority_docs:
-        shown = priority_docs[:40]
-        extra_note = f"\n- ... ({len(priority_docs) - 40} more in /tmp/work/manifest.json)" if len(priority_docs) > 40 else ""
+        shown = priority_docs[:25]
+        extra_note = f"\n- ... (+{len(priority_docs) - 25} more in /tmp/work/manifest.json)" if len(priority_docs) > 25 else ""
         block += (
             f"### PRIORITY INPUT FILES ({len(priority_docs)})\n"
             + "\n".join(f"- {p}" for p in shown)
@@ -390,7 +436,7 @@ def format_manifest_block(instruction: str, manifest: EnvManifest) -> str:
             rem = max(0, _INLINE_POLICY_CHAR_CAP - used)
             if rem <= 200:
                 doc_chunks.append(
-                    f"#### {doc.get('path')} (NOT INLINED — READ FULL TEXT AT `{doc.get('saved_path')}`, {doc.get('total_chars')} chars)"
+                    f"#### {doc.get('path')} (NOT INLINED — READ FULL TEXT AT `{doc.get('saved_path')}`, {doc.get('total_chars')} chars; policy reads return up to 16K chars unchopped)"
                 )
                 continue
             snippet = preview[:rem]
@@ -398,7 +444,7 @@ def format_manifest_block(instruction: str, manifest: EnvManifest) -> str:
             if doc.get("scanned_pdf"):
                 note = " (SCANNED_IMAGE_ONLY_PDF — use `inspect_image` or `batch_inspect_documents`)"
             elif doc.get("truncated") or len(snippet) < int(doc.get("total_chars", 0)):
-                note = f" (TRUNCATED — full text saved at `{doc.get('saved_path')}`, {doc.get('total_chars')} chars)"
+                note = f" (TRUNCATED — full text saved at `{doc.get('saved_path')}`, {doc.get('total_chars')} chars; reading this policy file returns up to 16K chars unchopped)"
             else:
                 note = f" (full text, {doc.get('total_chars')} chars, saved at `{doc.get('saved_path')}`)"
             doc_chunks.append(f"#### {doc.get('path')}{note}\n```\n{snippet}\n```")
@@ -413,14 +459,32 @@ def format_manifest_block(instruction: str, manifest: EnvManifest) -> str:
         xl_chunks: list[str] = []
         used_xl = 0
         for doc in manifest.xlsx_docs:
-            preview = str(doc.get("preview", ""))
-            rem = max(0, 5_000 - used_xl)
-            snippet = preview[:rem]
+            schema_card = doc.get("schema_card")
+            if isinstance(schema_card, dict) and schema_card:
+                snippet = json.dumps(schema_card, ensure_ascii=False, sort_keys=True)
+            else:
+                raw_prev = str(doc.get("preview", "")).strip()
+                try:
+                    parsed_prev = json.loads(raw_prev) if raw_prev else None
+                except (TypeError, ValueError):
+                    parsed_prev = None
+                if parsed_prev is not None:
+                    snippet = json.dumps(parsed_prev, ensure_ascii=False, sort_keys=True)
+                else:
+                    snippet = json.dumps(
+                        {"sheets": doc.get("sheets") or [], "saved_path": doc.get("saved_path"), "total_chars": doc.get("total_chars")},
+                        ensure_ascii=False,
+                        sort_keys=True,
+                    )
+            if used_xl > 0 and (used_xl + len(snippet) > 6_000):
+                snippet = json.dumps(
+                    {"sheets": doc.get("sheets") or [], "saved_path": doc.get("saved_path"), "note": "see saved_path"},
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
             used_xl += len(snippet)
             note = f" (sheets={doc.get('sheets')}; full JSON saved at `{doc.get('saved_path')}`)"
             xl_chunks.append(f"#### {doc.get('path')}{note}\n```json\n{snippet}\n```")
-            if used_xl >= 5_000:
-                break
         block += "### PRE-EXTRACTED EXCEL WORKBOOKS (STDLIB JSON — read `row['cols']['A']`)\n" + "\n\n".join(xl_chunks) + "\n\n"
 
     if manifest.is_gui:

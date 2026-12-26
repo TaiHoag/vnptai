@@ -12,6 +12,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -93,7 +94,7 @@ def cmd_docx_text(args: argparse.Namespace) -> None:
         print(json.dumps({"error": f"File not found: {p}"}))
         return
     try:
-        print(dump_docx(p))
+        print(unicodedata.normalize("NFC", dump_docx(p)))
     except Exception as exc:
         print(f"ERROR extracting DOCX text: {exc}")
 

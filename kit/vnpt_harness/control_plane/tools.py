@@ -59,16 +59,12 @@ def build_base_tools(is_gui: bool = False) -> list[dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "run_shell",
-                "description": (
-                    "Run bash/python inside the container (default 90s timeout, returns EXIT=124 on timeout). "
-                    "In readonly mode: write scratch/extracted/staged files only under `/tmp/work/`; "
-                    "never modify protected input dirs or `/app/output/` before Gate approval."
-                ),
+                "description": "Run bash/python (default 90s; EXIT=124 timeout). Readonly: write only under `/tmp/work/`; never modify protected inputs or `/app/output/` before Gate APPROVE.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "command": {"type": "string"},
-                        "timeout_sec": {"type": "integer", "description": "Optional timeout (10-180s, default 90)."},
+                        "timeout_sec": {"type": "integer", "description": "10-180s (default 90)"},
                     },
                     "required": ["command"],
                 },
@@ -78,16 +74,10 @@ def build_base_tools(is_gui: bool = False) -> list[dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "write_file",
-                "description": (
-                    "Write UTF-8 text to an absolute path (e.g. `/tmp/work/solver.py`). "
-                    "Use `patch_file` for targeted edits to existing scripts."
-                ),
+                "description": "Write UTF-8 text to absolute path (use `patch_file` for targeted edits).",
                 "parameters": {
                     "type": "object",
-                    "properties": {
-                        "path": {"type": "string"},
-                        "content": {"type": "string"},
-                    },
+                    "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
                     "required": ["path", "content"],
                 },
             },
@@ -96,7 +86,7 @@ def build_base_tools(is_gui: bool = False) -> list[dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "patch_file",
-                "description": "Replace an exact non-empty substring inside an existing file.",
+                "description": "Replace exact non-empty substring in file.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -113,17 +103,17 @@ def build_base_tools(is_gui: bool = False) -> list[dict[str, Any]]:
             "function": {
                 "name": "inspect_image",
                 "description": (
-                    "Inspect an image or a single PDF page (auto-rendered at 200 DPI) using multimodal vision. "
-                    "Optionally crop-zoom via `box='x1,y1,x2,y2'`. Defaults to `use_pro=true` for maximum accuracy."
+                    "Vision inspect image or 1 PDF page (200 DPI). Optional `box='x1,y1,x2,y2'`. "
+                    "Defaults `use_pro=false` (`v-swift`, auto-escalates to `v-pro` on handwriting/stamps/strikethroughs/blurry digits)."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "path": {"type": "string"},
                         "question": {"type": "string"},
-                        "box": {"type": "string", "description": "Optional crop box 'x1,y1,x2,y2'."},
-                        "page": {"type": "integer", "description": "1-based page number for PDFs (default 1)."},
-                        "use_pro": {"type": "boolean", "description": "Default true for precision OCR/stamps/handwriting."},
+                        "box": {"type": "string", "description": "'x1,y1,x2,y2'"},
+                        "page": {"type": "integer", "description": "1-based (default 1)"},
+                        "use_pro": {"type": "boolean", "description": "Default false (auto-escalates)."},
                     },
                     "required": ["path", "question"],
                 },
@@ -134,37 +124,57 @@ def build_base_tools(is_gui: bool = False) -> list[dict[str, Any]]:
             "function": {
                 "name": "batch_inspect_documents",
                 "description": (
-                    "Parallel OCR/visual extraction across multiple scanned PDFs or images via `v-flash` "
-                    "with automatic `v-pro` (`medium`) high-DPI verification for handwriting, red stamps, "
-                    "signatures, strikethroughs, checkmarks (✓/✗), or arithmetic. Writes `/tmp/work/ocr_index.json`."
+                    "Parallel `v-flash` OCR across scanned PDFs/images with `v-pro` (`medium`) escalation for "
+                    "handwriting/stamps/signatures/strikethroughs/✓✗/arithmetic. Writes `/tmp/work/ocr_index.json`."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "paths": {"type": "array", "items": {"type": "string"}},
                         "question": {"type": "string"},
-                        "pages": {"type": "string", "description": "Page range for PDFs, e.g. '1-5' (default '1-8')."},
-                        "escalate_pro": {"type": "boolean", "description": "Default true."},
+                        "pages": {"type": "string", "description": "1-based range 'A-B' (default '1-8')"},
+                        "max_pages_per_pdf": {"type": "integer", "description": "Default 8"},
+                        "escalate_patterns": {"type": "array", "items": {"type": "string"}},
+                        "escalate_pro": {"type": "boolean", "description": "Default true"},
                     },
                     "required": ["paths", "question"],
                 },
             },
         },
+        *(
+            []
+            if is_gui
+            else [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "summarize_large_doc",
+                        "description": "128K-context `v-flash` extractor for a single >35K-char text/JSON/HTML/log file.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string"},
+                                "question": {"type": "string"},
+                            },
+                            "required": ["path", "question"],
+                        },
+                    },
+                }
+            ]
+        ),
         {
             "type": "function",
             "function": {
-                "name": "summarize_large_doc",
-                "description": (
-                    "Read-only 128K-context `v-flash` extractor for a single oversized (>35K chars) log, PDF text, "
-                    "or HTML dump so it does not crowd main context."
-                ),
+                "name": "read_file",
+                "description": "Read UTF-8 lines (default 200; extracted policy files return <=16K chars unchopped).",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "path": {"type": "string", "description": "Absolute container path to UTF-8 text/JSON/HTML/log file."},
-                        "question": {"type": "string", "description": "Exact fields/rules/records to extract."},
+                        "path": {"type": "string"},
+                        "start_line": {"type": "integer", "description": "1-based (default 1)"},
+                        "end_line": {"type": "integer", "description": "1-based (default +199)"},
                     },
-                    "required": ["path", "question"],
+                    "required": ["path"],
                 },
             },
         },
@@ -172,7 +182,7 @@ def build_base_tools(is_gui: bool = False) -> list[dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "load_bookmark",
-                "description": "Read verbatim lines (<=6K chars) from a truncated observation bookmark in `/tmp/work/bookmarks/`.",
+                "description": "Read verbatim lines (<=6K chars; <=16K for policy bookmarks) from `/tmp/work/bookmarks/`.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -187,53 +197,58 @@ def build_base_tools(is_gui: bool = False) -> list[dict[str, Any]]:
         {
             "type": "function",
             "function": {
-                "name": "submit_action_plan",
+                "name": "update_state",
                 "description": (
-                    "Submit staged deliverables (`/tmp/work/staged_output/*`), `policy_checklist`, and planned "
-                    "mutations to the 2-Layer Pre-Commit Gate (Deterministic Checks + Independent `v-pro` Policy Audit). "
-                    "On APPROVE, the harness AUTOMATICALLY and IDEMPOTENTLY promotes approved outputs to `/app/output/` "
-                    "and executes structured `external_mutations` (or one-shot `commit_script`) exactly once!"
+                    "Update `/tmp/work/state.json`. Maintain `gui_scope_manifest[item_id]={in_scope,decision,reason_code?,status:'PENDING'|'COMMITTED_VERIFIED'|'SKIPPED_OUT_OF_SCOPE'}`."
+                    if is_gui
+                    else "Persist `confirmed_rules`, `ruled_out`, `extracted_files`, `items_status` to `/tmp/work/state.json`."
                 ),
                 "parameters": {
                     "type": "object",
+                    "properties": (
+                        {
+                            "confirmed_rules": {"type": "array", "items": {"type": "string"}},
+                            "ruled_out": {"type": "array", "items": {"type": "string"}},
+                            "extracted_files": {"type": "object"},
+                            "items_status": {"type": "object"},
+                            "gui_scope_manifest": {"type": "object"},
+                        }
+                        if is_gui
+                        else {
+                            "confirmed_rules": {"type": "array", "items": {"type": "string"}},
+                            "ruled_out": {"type": "array", "items": {"type": "string"}},
+                            "extracted_files": {"type": "object"},
+                            "items_status": {"type": "object"},
+                        }
+                    ),
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "submit_action_plan",
+                "description": "Submit staged `/tmp/work/staged_output/*`, `policy_checklist`, and mutations to Pre-Commit Gate; APPROVE auto-promotes & commits once.",
+                "parameters": {
+                    "type": "object",
                     "properties": {
-                        "outputs": {
-                            "type": "array",
-                            "description": "Deliverables to promote to `/app/output/...` (each `{path, summary}`).",
-                            "items": {"type": "object"},
-                        },
-                        "external_mutations": {
-                            "type": "array",
-                            "description": (
-                                "Executable HTTP/mail mutations (must be [] for read-only tasks). Each entry may include "
-                                "`idempotency_key`, `method` (POST/PUT/PATCH/DELETE), `url`, `json` or `form` or `data`, "
-                                "and for emails `to`, `in_reply_to`, `subject`, `body`."
-                            ),
-                            "items": {"type": "object"},
-                        },
-                        "commit_script": {
-                            "type": "string",
-                            "description": (
-                                "Optional path (e.g. `/tmp/work/commit_mutations.py`) for complex multi-step mutations "
-                                "(e.g. CSRF tokens). Executed ONCE by the harness on APPROVE; never run manually twice."
-                            ),
-                        },
-                        "policy_checklist": {
-                            "type": "array",
-                            "description": "Rule-by-rule verification checklist: [{clause, rule, how_enforced, verified_result}].",
-                            "items": {"type": "object"},
-                        },
-                        "processed_item_ids": {
-                            "type": "array",
-                            "description": "For GUI tasks: list of in-scope item_ids committed via `gui_commit`.",
-                            "items": {"type": "string"},
-                        },
-                        "readback_urls": {
-                            "type": "array",
-                            "description": "Optional HTTP GET URLs to verify after commit.",
-                            "items": {"type": "string"},
-                        },
-                        "solver_path": {"type": "string", "description": "Path to solver script (default `/tmp/work/solver.py`)."},
+                        "outputs": {"type": "array", "description": "`[{path,summary}]` for `/app/output/`", "items": {"type": "object"}},
+                        "external_mutations": {"type": "array", "description": "`[]` if read-only; `{idempotency_key,method,url,json|form|data}` or `{to,in_reply_to,subject,body}`", "items": {"type": "object"}},
+                        "commit_script": {"type": "string", "description": "Optional one-shot script path"},
+                        "policy_checklist": {"type": "array", "description": "`[{clause,rule,how_enforced,verified_result}]`", "items": {"type": "object"}},
+                        **(
+                            {
+                                "processed_item_ids": {
+                                    "type": "array",
+                                    "description": "GUI item_ids committed via `gui_act_commit`",
+                                    "items": {"type": "string"},
+                                },
+                            }
+                            if is_gui
+                            else {}
+                        ),
+                        "readback_urls": {"type": "array", "items": {"type": "string"}},
+                        "solver_path": {"type": "string", "description": "Default `/tmp/work/solver.py`"},
                         "verification_summary": {"type": "string"},
                     },
                     "required": ["outputs", "external_mutations", "verification_summary"],
@@ -244,7 +259,7 @@ def build_base_tools(is_gui: bool = False) -> list[dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "finish_task",
-                "description": "Finish execution and run Stage 4 Post-Commit Readback & Deterministic Audit.",
+                "description": "Finish and run Stage 4 Post-Commit Audit.",
                 "parameters": {
                     "type": "object",
                     "properties": {"summary": {"type": "string"}},
@@ -257,26 +272,6 @@ def build_base_tools(is_gui: bool = False) -> list[dict[str, Any]]:
     if is_gui:
         tools.extend(
             [
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "update_state",
-                        "description": (
-                            "Update `/tmp/work/state.json`. Maintain `gui_scope_manifest` mapping every discovered "
-                            "item_id to `{in_scope: bool, decision: str, reason_code?: str, status: 'PENDING'|'COMMITTED_VERIFIED'|'SKIPPED_OUT_OF_SCOPE'}`."
-                        ),
-                        "parameters": {
-                            "type": "object",
-                            "properties": {
-                                "confirmed_rules": {"type": "array", "items": {"type": "string"}},
-                                "ruled_out": {"type": "array", "items": {"type": "string"}},
-                                "extracted_files": {"type": "object"},
-                                "items_status": {"type": "object"},
-                                "gui_scope_manifest": {"type": "object"},
-                            },
-                        },
-                    },
-                },
                 {
                     "type": "function",
                     "function": {

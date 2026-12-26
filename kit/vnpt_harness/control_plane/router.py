@@ -244,25 +244,20 @@ class DecisionRouter:
         if commit_mode == "full_commit" and not is_gui:
             return "v-pro", False, ("medium" if has_pending_mutations else "low")
 
-        # 4. GUI tasks: full `medium` visual reasoning by default; fast `low` only after pure reversible scroll/nav batches.
+        # 4. GUI tasks: keep reasoning_effort steady at `medium` to avoid cache-busting medium<->low ping-pong.
         if is_gui:
-            if last_tool_name == "gui_act_reversible" and step_idx > 0:
-                return "v-pro", False, "low"
             return "v-pro", False, "medium"
 
         # 5. Standard CLI / BIZ_HTTP turns:
         #    Turn 0 (initial plan) -> `medium`.
-        #    Simple EASY no-policy tasks -> `low` after Turn 0.
-        #    Policy/Medium/Hard tasks -> `low` on routine rapid shell/bookmark reads, upgrading to `medium`
-        #    after visual extraction (`inspect_image`/`batch_inspect_documents`/`summarize_large_doc`) or
-        #    on synthesis cadence (every 3rd step) so solver authoring & plan submission get full `medium` reasoning!
+        #    Avoid arbitrary periodic `step_idx % 5 == 0` flips (which risk prefix cache flushes if the
+        #    gateway injects effort into the chat template). Stay steady on `low` during routine extraction,
+        #    upgrading to `medium` only after visual/large-doc synthesis or on error/livelock/gate recovery.
         if step_idx == 0:
             return "v-pro", False, "medium"
         if route is not None and route.default_effort == "low":
             return "v-pro", False, "low"
         if last_tool_name in ("inspect_image", "batch_inspect_documents", "summarize_large_doc"):
-            return "v-pro", False, "medium"
-        if step_idx % 5 == 0:
             return "v-pro", False, "medium"
         return "v-pro", False, "low"
 

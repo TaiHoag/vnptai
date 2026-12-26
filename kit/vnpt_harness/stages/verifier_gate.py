@@ -13,9 +13,13 @@ Layer B — High-Rigor Independent Policy Auditor (`v-pro`, `reasoning_effort='m
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import posixpath
 import shlex
+import struct
+import zlib
 from dataclasses import dataclass
 from typing import Any
 
@@ -32,6 +36,134 @@ from ..control_plane.guards import (
 from ._json_utils import extract_first_json_object, extract_last_json_object
 
 _POLICY_DOCS_CHAR_CAP = 56_000
+
+
+def _paeth_predictor(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    return b if pb <= pc else c
+
+
+def _downsample_png_b64(b64_str: str, *, max_w: int = 640, max_h: int = 360) -> str:
+    """Pure-stdlib PNG box-downsampler for GUI context_b64 (~1280x720 -> 640x360, ~1,500 -> ~300 tok).
+
+    Gracefully returns original b64_str for non-PNG, small, or unsupported bit-depth/interlaced inputs.
+    """
+    if not b64_str:
+        return b64_str
+    try:
+        raw = base64.b64decode(b64_str, validate=False)
+        if len(raw) < 33 or raw[:8] != b"\x89PNG\r\n\x1a\n":
+            return b64_str
+        pos = 8
+        w = h = bit_depth = color_type = interlace = 0
+        idat_parts: list[bytes] = []
+        while pos + 12 <= len(raw):
+            clen = struct.unpack(">I", raw[pos : pos + 4])[0]
+            ctype = raw[pos + 4 : pos + 8]
+            cdata = raw[pos + 8 : pos + 8 + clen]
+            pos += 12 + clen
+            if ctype == b"IHDR" and clen >= 13:
+                w, h, bit_depth, color_type, _, _, interlace = struct.unpack(">IIBBBBB", cdata[:13])
+            elif ctype == b"IDAT":
+                idat_parts.append(cdata)
+            elif ctype == b"IEND":
+                break
+        if bit_depth != 8 or interlace != 0 or color_type not in (2, 6) or not idat_parts:
+            return b64_str
+        if w <= max_w and h <= max_h:
+            return b64_str
+        bpp = 3 if color_type == 2 else 4
+        stride = w * bpp
+        decomp = zlib.decompress(b"".join(idat_parts))
+        if len(decomp) < h * (stride + 1):
+            return b64_str
+
+        # Unfilter scanlines (all 5 PNG filters: None/Sub/Up/Average/Paeth).
+        rows: list[bytes | bytearray] = []
+        prev: bytes | bytearray = bytes(stride)
+        mv = memoryview(decomp)
+        idx = 0
+        for _ in range(h):
+            ftype = decomp[idx]
+            idx += 1
+            if ftype == 0:
+                cur: bytes | bytearray = mv[idx : idx + stride].tobytes()
+                idx += stride
+            else:
+                cur = bytearray(mv[idx : idx + stride])
+                idx += stride
+                if ftype == 1:
+                    for i in range(bpp, stride):
+                        cur[i] = (cur[i] + cur[i - bpp]) & 0xFF
+                elif ftype == 2:
+                    for i in range(stride):
+                        cur[i] = (cur[i] + prev[i]) & 0xFF
+                elif ftype == 3:
+                    for i in range(stride):
+                        a = cur[i - bpp] if i >= bpp else 0
+                        cur[i] = (cur[i] + ((a + prev[i]) >> 1)) & 0xFF
+                elif ftype == 4:
+                    for i in range(stride):
+                        a = cur[i - bpp] if i >= bpp else 0
+                        b = prev[i]
+                        c = prev[i - bpp] if i >= bpp else 0
+                        cur[i] = (cur[i] + _paeth_predictor(a, b, c)) & 0xFF
+                else:
+                    return b64_str
+            rows.append(cur)
+            prev = cur
+
+        # Proportional bounding-box scaling (preserves aspect ratio on 1024x768, 1280x800, 1280x720).
+        scale = min(max_w / w, max_h / h)
+        nw = max(1, int(round(w * scale)))
+        nh = max(1, int(round(h * scale)))
+        out_raw = bytearray()
+
+        if w == 2 * nw and h == 2 * nh:
+            # Fast exact 2x2 byte-slice box-averaging (<60ms on 1280x720 RGB/RGBA in pure Python!).
+            step2 = 2 * bpp
+            for y in range(0, h, 2):
+                r0 = rows[y]
+                r1 = rows[y + 1]
+                row_out = bytearray(nw * bpp)
+                for ch in range(bpp):
+                    row_out[ch::bpp] = bytes(
+                        (a + b + d + e) >> 2
+                        for a, b, d, e in zip(r0[ch::step2], r0[ch + bpp :: step2], r1[ch::step2], r1[ch + bpp :: step2])
+                    )
+                out_raw.append(0)
+                out_raw.extend(row_out)
+        else:
+            # Area-mapped 2x2 box averaging for non-integer ratios (e.g. 1024x768 -> 480x360).
+            x_pairs = [
+                (min(w - 1, int(nx * w / nw)) * bpp, min(w - 1, int((nx + 0.5) * w / nw)) * bpp)
+                for nx in range(nw)
+            ]
+            for ny in range(nh):
+                y0 = min(h - 1, int(ny * h / nh))
+                y1 = min(h - 1, int((ny + 0.5) * h / nh))
+                r0 = rows[y0]
+                r1 = rows[y1]
+                row_out = bytearray(nw * bpp)
+                pos_out = 0
+                for x0, x1 in x_pairs:
+                    for ch in range(bpp):
+                        row_out[pos_out] = (r0[x0 + ch] + r0[x1 + ch] + r1[x0 + ch] + r1[x1 + ch]) >> 2
+                        pos_out += 1
+                out_raw.append(0)
+                out_raw.extend(row_out)
+
+        def _chunk(tag: bytes, payload: bytes) -> bytes:
+            return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
+
+        ihdr = struct.pack(">IIBBBBB", nw, nh, 8, color_type, 0, 0, 0)
+        png_bytes = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(bytes(out_raw), level=1)) + _chunk(b"IEND", b"")
+        return base64.b64encode(png_bytes).decode("ascii")
+    except Exception:
+        return b64_str
 
 
 @dataclass
@@ -65,14 +197,18 @@ def _truncate_docs_chronological(raw_docs: dict[str, Any], char_cap: int = _POLI
     def _sort_key(item: tuple[str, Any]) -> tuple[int, int, str]:
         name, val = item
         hints = val.get("override_hints", []) if isinstance(val, dict) else []
-        dates = val.get("dates", []) if isinstance(val, dict) else []
+        dates = (val.get("detected_dates") or val.get("dates") or []) if isinstance(val, dict) else []
         low = name.lower()
         is_override = (
             0
             if (hints or any(k in low for k in ("bo_sung", "phu_luc", "addendum", "override", "errata", "dinh_chinh", "dieu_chinh")))
             else 1
         )
-        date_rank = -int(max(dates).replace("-", "")) if dates and max(dates).replace("-", "").isdigit() else 0
+        date_rank = 0
+        if dates:
+            mx = max(str(d) for d in dates).replace("-", "")
+            if mx.isdigit():
+                date_rank = -int(mx)
         return (is_override, date_rank, low)
 
     ordered = sorted(raw_docs.items(), key=_sort_key)
@@ -80,16 +216,36 @@ def _truncate_docs_chronological(raw_docs: dict[str, Any], char_cap: int = _POLI
     used = 0
     per_doc_cap = max(5_000, char_cap // max(1, min(len(ordered), 6)))
     for k, v in ordered:
-        txt = v.get("text", "") if isinstance(v, dict) else str(v)
+        if isinstance(v, dict):
+            txt_key = (
+                "text_preview"
+                if "text_preview" in v
+                else ("text" if "text" in v else ("preview" if "preview" in v else "text"))
+            )
+            txt = str(v.get(txt_key) or "")
+        else:
+            txt_key = ""
+            txt = str(v)
         if len(txt) > per_doc_cap:
             head = int(per_doc_cap * 0.65)
-            tail = per_doc_cap - head - 60
-            trimmed = f"{txt[:head]}\n...[TRUNCATED {len(txt) - head - tail} chars]...\n{txt[-tail:]}"
-            v_out = {**v, "text": trimmed} if isinstance(v, dict) else trimmed
+            tail = max(0, per_doc_cap - head - 60)
+            trimmed = f"{txt[:head]}\n...[TRUNCATED {len(txt) - head - tail} chars]...\n{txt[-tail:]}" if tail else f"{txt[:head]}\n...[TRUNCATED {len(txt) - head} chars]..."
+            v_out = {**v, txt_key: trimmed} if isinstance(v, dict) else trimmed
         else:
             v_out = v
         cost = len(json.dumps({k: v_out}, ensure_ascii=False))
         if used + cost > char_cap and out:
+            # Fit a compact head/tail slice in remaining budget instead of dropping the document wholesale.
+            rem_budget = max(0, char_cap - used - 260)
+            if rem_budget >= 400 and isinstance(v, dict) and txt:
+                head = int(rem_budget * 0.65)
+                tail = max(0, rem_budget - head - 60)
+                trimmed_rem = f"{txt[:head]}\n...[TRUNCATED {len(txt) - head - tail} chars]...\n{txt[-tail:]}" if tail else txt[:head]
+                v_out = {**v, txt_key: trimmed_rem}
+                cost = len(json.dumps({k: v_out}, ensure_ascii=False))
+                if used + cost <= char_cap:
+                    out[k] = v_out
+                    used += cost
             continue
         out[k] = v_out
         used += cost
@@ -380,6 +536,12 @@ class PreCommitGate:
         self.governor = governor
         self.last_staged_hashes: dict[str, str] = {}
         self.last_sanity_warnings: list[str] = []
+        self._frozen_gui_rubric: str | None = None
+        self._frozen_gui_policy_hash: str = ""
+        self._gui_commit_attempts: int = 0
+        self._gui_rejected_items: set[str] = set()
+        self._last_gui_verdict_approved: bool = False
+        self._verified_gui_decisions: set[str] = set()
 
     async def check_inputs_intact(self, env: BaseEnvironment, *, fast: bool = False) -> GateVerdict | None:
         """Fail-closed E3 input integrity check against /tmp/work/.input_hashes.json."""
@@ -701,18 +863,27 @@ class PreCommitGate:
             '"fix_hint": "exact targeted fix in solver/plan, or empty string"}'
         )
 
+        # Static-first JSON key ordering: immutable instruction + policy_docs FIRST
+        # so Gate retries reuse the KV-cache prefix (~87% hit) while keeping messages[1]["content"] strict JSON.
+        ordered_policy_docs = json.loads(json.dumps(policy_docs, ensure_ascii=False, sort_keys=True))
         user_payload: dict[str, Any] = {
-            "sanity_warnings": sanity_warnings,
             "instruction": instruction,
             "is_gui": is_gui,
-            "committed_item_ids": committed_item_ids,
-            "action_plan": action_plan,
-            "solver_output": (solver_output or "")[:8_000],
-            "solver_code": solver_code[:16_000],
-            "staged_deliverables": staged_info.get("files", []),
-            "staged_issues": staged_issues[:20],
-            "policy_docs": policy_docs,
+            "policy_docs": ordered_policy_docs,
         }
+        if case_verify_checks:
+            user_payload["verify_checks"] = list(case_verify_checks)
+        user_payload.update(
+            {
+                "sanity_warnings": sanity_warnings,
+                "committed_item_ids": committed_item_ids,
+                "action_plan": action_plan,
+                "solver_output": (solver_output or "")[:8_000],
+                "solver_code": solver_code[:16_000],
+                "staged_deliverables": staged_info.get("files", []),
+                "staged_issues": staged_issues[:20],
+            }
+        )
         if commit_script_code:
             user_payload["commit_script_code"] = commit_script_code[:8_000]
         if state.get("confirmed_rules") or state.get("items_status"):
@@ -720,13 +891,13 @@ class PreCommitGate:
                 "confirmed_rules": state.get("confirmed_rules", [])[:20],
                 "items_status": state.get("items_status", {}),
             }
-        if case_verify_checks:
-            user_payload["verify_checks"] = list(case_verify_checks)
         if is_mutating_biz and not ext_muts and not commit_script:
             user_payload["warning"] = (
                 "BIZ_HTTP task submitted empty external_mutations and no commit_script; "
                 "confirm whether the task is strictly read-only or missing required mutations."
             )
+
+        user_content = json.dumps(user_payload, ensure_ascii=False, indent=2)
 
         rem_sec = self.governor.remaining_sec()
         has_sentinel_warn = any("(sentinel/placeholder)" in w for w in sanity_warnings)
@@ -748,7 +919,7 @@ class PreCommitGate:
                 tier="v-pro",
                 messages=[
                     {"role": "system", "content": critic_system},
-                    {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False, indent=2)},
+                    {"role": "user", "content": user_content},
                 ],
                 reasoning_effort=gate_effort,
                 max_tokens=gate_max_tok,
@@ -767,6 +938,66 @@ class PreCommitGate:
                         "symbolic-aiguard-fallback",
                     )
             raise
+
+    async def _get_frozen_gui_policy_grounding(
+        self,
+        *,
+        instruction: str,
+        policy_docs: dict[str, Any],
+        parent_step_id: int | None = None,
+        parent_tool_call_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Avoid resending up to 56K raw policy_docs on all 24 v-pro GUI commits without risking recall.
+
+        If policy_docs <= 6,000 chars (~2,500 tok), keep verbatim (zero omission risk).
+        If > 6,000 chars, distill a frozen <= 6,000-char gui_commit_rubric ONCE using `v-pro` (`medium`)
+        — preserving every Vietnamese exception, threshold, addendum override, and rejection code —
+        and reuse it verbatim across every subsequent GUI commit.
+        """
+        if not policy_docs:
+            return {"policy_docs": {}}
+        raw_pol = json.dumps(policy_docs, ensure_ascii=False, sort_keys=True)
+        if len(raw_pol) <= 6_000:
+            return {"policy_docs": policy_docs}
+
+        digest = hashlib.sha256(raw_pol.encode("utf-8", errors="replace")).hexdigest()[:16]
+        if self._frozen_gui_rubric and self._frozen_gui_policy_hash == digest:
+            return {"gui_commit_rubric": self._frozen_gui_rubric}
+
+        rubric_sys = (
+            "You are preparing a lossless pre-commit safety rubric for irreversible GUI actions.\n"
+            "Extract EVERY actionable scope filter, approval/rejection rule, numeric threshold, exception clause, "
+            "reason code, chronological addendum/override, and field format requirement from `instruction` and `policy_docs` "
+            "into concise verbatim-anchored bullets (<= 5,500 chars). NEVER omit an exception clause, date override, or rejection code."
+        )
+        try:
+            res = await self.dispatcher.complete(
+                tier="v-pro",
+                messages=[
+                    {"role": "system", "content": rubric_sys},
+                    {
+                        "role": "user",
+                        "content": json.dumps(
+                            {"instruction": instruction, "policy_docs": policy_docs},
+                            ensure_ascii=False,
+                            sort_keys=True,
+                        ),
+                    },
+                ],
+                reasoning_effort="medium",
+                max_tokens=4096,
+                log_subcall_stage="gate_gui_rubric_distill",
+                parent_step_id=parent_step_id,
+                parent_tool_call_id=parent_tool_call_id,
+            )
+            distilled = (res.content or "").strip()
+            if distilled:
+                self._frozen_gui_rubric = distilled[:6_000]
+                self._frozen_gui_policy_hash = digest
+                return {"gui_commit_rubric": self._frozen_gui_rubric}
+        except Exception:
+            pass
+        return {"policy_docs": _truncate_docs_chronological(policy_docs, char_cap=8_000)}
 
     async def verify_gui_action(
         self,
@@ -828,23 +1059,73 @@ class PreCommitGate:
             '"defect": "...", "fix_hint": "...", "corrected_box_id": null, "corrected_xy": [int, int] | null}'
         )
 
-        payload: dict[str, Any] = {
+        policy_grounding = await self._get_frozen_gui_policy_grounding(
+            instruction=instruction,
+            policy_docs=policy_docs,
+            parent_step_id=parent_step_id,
+            parent_tool_call_id=parent_tool_call_id,
+        )
+
+        # Static-first ordering for GUI critic: ONLY truly immutable instruction + frozen policy/rubric
+        # in <static_grounding>; mutable gui_notes + gui_intent + state in <gui_commit_request>;
+        # per-click crosshair images LAST so updates to gui_notes never invalidate the static prefix!
+        static_gui_payload: dict[str, Any] = {
             "instruction": instruction,
+            **policy_grounding,
+        }
+        dynamic_gui_payload: dict[str, Any] = {
             "gui_intent": gui_intent,
-            "policy_docs": policy_docs,
             "gui_notes": gui_notes,
             "confirmed_rules": (state.get("confirmed_rules") or [])[:20],
             "items_status": state.get("items_status") or {},
         }
-        content_parts: list[dict[str, Any]] = []
+        content_parts: list[dict[str, Any]] = [
+            {
+                "type": "text",
+                "text": (
+                    "<static_grounding>\n"
+                    + json.dumps(static_gui_payload, ensure_ascii=False, sort_keys=True, indent=2)
+                    + "\n</static_grounding>"
+                ),
+            },
+            {
+                "type": "text",
+                "text": (
+                    "<gui_commit_request>\n"
+                    + json.dumps(dynamic_gui_payload, ensure_ascii=False, sort_keys=True, indent=2)
+                    + "\n</gui_commit_request>"
+                ),
+            },
+        ]
         if crop_b64:
             content_parts.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{crop_b64}"}})
         if context_b64 and context_b64 != crop_b64:
-            content_parts.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{context_b64}"}})
-        content_parts.append({"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)})
+            # Downsample full-screen context_b64 to <=640x360 (~300 tok vs ~1,500 tok) whenever 1:1 crop_b64 is attached!
+            ctx_to_send = _downsample_png_b64(context_b64, max_w=640, max_h=360) if crop_b64 else context_b64
+            content_parts.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{ctx_to_send}"}})
 
+        self._gui_commit_attempts += 1
         gui_rem = self.governor.remaining_sec() if self.governor is not None else 300.0
-        gui_effort = "low" if gui_rem < 45.0 else "medium"
+        reason_code = str(gui_intent.get("reason_code") or "").strip()
+        target_desc_low = str(gui_intent.get("target_description") or "").lower()
+        gsm_entry = (state.get("gui_scope_manifest") or {}).get(item_id)
+        decision_str = str((gsm_entry or {}).get("decision") or "").strip().upper() if isinstance(gsm_entry, dict) else ""
+        has_ambiguity = bool(isinstance(gsm_entry, dict) and (gsm_entry.get("ambiguous") or gsm_entry.get("needs_review")))
+        is_exception_or_reject = bool(
+            reason_code
+            or any(k in decision_str for k in ("REJECT", "DELETE", "OVERRIDE", "EXCEPTION", "DENY"))
+            or any(k in target_desc_low for k in ("reject", "từ chối", "delete", "xóa", "huỷ", "hủy", "override"))
+        )
+        routine_repeat_ok = (
+            self._gui_commit_attempts >= 3
+            and self._last_gui_verdict_approved
+            and (not item_id or item_id not in self._gui_rejected_items)
+            and (not is_exception_or_reject)
+            and (not has_ambiguity)
+            and bool(decision_str)
+            and (decision_str in self._verified_gui_decisions)
+        )
+        gui_effort = "low" if (gui_rem < 45.0 or routine_repeat_ok) else "medium"
         try:
             res = await self.dispatcher.complete(
                 tier="v-pro",
@@ -859,7 +1140,16 @@ class PreCommitGate:
                 parent_step_id=parent_step_id,
                 parent_tool_call_id=parent_tool_call_id,
             )
-            return _parse_verdict(res.content), res.response_id
+            verdict = _parse_verdict(res.content)
+            if verdict.verdict == "APPROVE":
+                self._last_gui_verdict_approved = True
+                if decision_str and not is_exception_or_reject:
+                    self._verified_gui_decisions.add(decision_str)
+            else:
+                self._last_gui_verdict_approved = False
+                if item_id:
+                    self._gui_rejected_items.add(item_id)
+            return verdict, res.response_id
         except Exception as exc:
             err_s = str(exc).lower()
             if "ai guard" in err_s or "unsafe content" in err_s or "copyright" in err_s:

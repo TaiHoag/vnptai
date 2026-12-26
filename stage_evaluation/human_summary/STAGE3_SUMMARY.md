@@ -13,10 +13,10 @@
 3. **No Latency or Retry Breakdown:** No split between LLM time, tool execution time, and retry sleep; retry/overflow/guard counters in `governor` are never exported.
 4. **Reproducibility Leaks:** Unlogged sampling params (`top_p` omitted), wall-clock-driven phase cuts, fixed GUI sleeps (`0.35s`), and ephemeral `/tmp/work/*` artifacts lost on container stop.
 
-## Target Contract (Next Iteration)
+## Target Contract (Next Iteration — Aligned with API v1.2 & Round 2)
 - **1 HTTP 200 LLM call = 1 flat top-level step** in `trajectory.json` (with two-phase flush before/after tools so 600s timeouts never drop the last call).
-- Log every overflow, retry, truncation, guard block, and wall-clock override explicitly, plus a trial-end cost/latency/counter summary.
-- Track a **3-tier dev rollout protocol** (Tier 0 fast check → Tier A `6 × k=3` stability → Tier B uncovered topologies) with topology-weighted 100-task quota projection (`<= 15–20%` of 150M per batch).
+- Log every overflow, retry, truncation, guard block, and wall-clock override explicitly, plus a trial-end summary covering **per-model daily burn** (`60M Flash / 50M Swift / 40M Pro`, `200K TPM / 20 RPM` in R1), **successful-only token efficiency** (Round 2 `điểm hiệu quả token`, excluding `429`/`5xx`/disconnects), **peak concurrency (`<= 5` R2)**, and `/tmp`+`/work` memory headroom (`4 GB RAM` R2).
+- Track a **tier-aligned dev rollout protocol** (`Tier 0` → `Tier 1` / `Tier 1 Milestone (-k 3)` → `Tier 2` uncovered topologies & `Medium`/`Hard` tasks) with corrected topology-weighted 100-task quota projection (`38 CLI_DATA + 30 BIZ_1host + 9 BIZ_2host + 11 GUI_HTTP + 12 GUI_X11`).
 
 ---
 *Full technical audit for agents: [STAGE3_CONTROLLED_EXECUTION_TRACE.md](../agent_spec/STAGE3_CONTROLLED_EXECUTION_TRACE.md)*

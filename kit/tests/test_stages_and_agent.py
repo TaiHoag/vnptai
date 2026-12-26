@@ -235,8 +235,8 @@ class TestStagesAndAgent(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught, len(seeded_neg))
 
     def test_v6_version(self) -> None:
-        self.assertEqual(__version__, "6.0.0")
-        self.assertEqual(self.agent.version(), "6.0.0")
+        self.assertEqual(__version__, "6.1.0")
+        self.assertEqual(self.agent.version(), "6.1.0")
 
     async def test_prober_populates_portal_map_end_to_end(self) -> None:
         portal_entries = [
@@ -313,7 +313,10 @@ class TestStagesAndAgent(unittest.IsolatedAsyncioTestCase):
         self.assertIn("POLICY CLAUSE-BY-CLAUSE", sys_msg)
         self.assertIn("sanity_warnings", sys_msg)
         user_payload = json.loads(batch_calls[0]["messages"][1]["content"])
-        self.assertEqual(list(user_payload.keys())[0], "sanity_warnings")
+        keys = list(user_payload.keys())
+        # Static-first KV-cache ordering: instruction + policy_docs precede dynamic sanity_warnings.
+        self.assertEqual(keys[0], "instruction")
+        self.assertLess(keys.index("policy_docs"), keys.index("sanity_warnings"))
 
         # 2. Policy-governed plan uses v-pro with reasoning_effort="medium", max_tokens=8192, solver_code <= 16000c.
         async def _fake_exec_policy(cmd, timeout_sec=30):
@@ -438,7 +441,9 @@ class TestStagesAndAgent(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(verdict.verdict, "REJECT")
         self.assertEqual(len(captured_payloads), 1)
-        self.assertEqual(list(captured_payloads[0].keys())[0], "sanity_warnings")
+        keys = list(captured_payloads[0].keys())
+        self.assertEqual(keys[0], "instruction")
+        self.assertLess(keys.index("policy_docs"), keys.index("sanity_warnings"))
         self.assertGreaterEqual(len(captured_payloads[0]["sanity_warnings"]), 8)
 
     async def test_agent_v51_inspect_image_caps_and_submit_plan_keeps_medium_effort(self) -> None:

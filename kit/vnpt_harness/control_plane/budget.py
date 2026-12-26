@@ -67,6 +67,11 @@ class BudgetAndTimeGovernor:
     guard_block_count: int = 0
     tool_error_count: int = 0
     gui_noop_clicks: int = 0
+    s1_mask_count: int = 0
+    s1_reclaimed_tokens: int = 0
+    s2_compact_count: int = 0
+    s3_guard_count: int = 0
+    inspect_image_escalations: int = 0
     wall_clock_triggered: bool = False
     wall_clock_events: list[dict[str, Any]] = field(default_factory=list)
     termination_reason: str = ""
@@ -262,6 +267,11 @@ class BudgetAndTimeGovernor:
             "guard_block_count": self.guard_block_count,
             "tool_error_count": self.tool_error_count,
             "gui_noop_clicks": self.gui_noop_clicks,
+            "s1_mask_count": self.s1_mask_count,
+            "s1_reclaimed_tokens": self.s1_reclaimed_tokens,
+            "s2_compact_count": self.s2_compact_count,
+            "s3_guard_count": self.s3_guard_count,
+            "inspect_image_escalations": self.inspect_image_escalations,
             "wall_clock_triggered": self.wall_clock_triggered,
             "wall_clock_events": list(self.wall_clock_events[-10:]),
             "termination_reason": self.termination_reason,

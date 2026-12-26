@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import json
 import os
 import random
@@ -25,15 +26,22 @@ _GLOBAL_PACER_LOCKS: dict[int, asyncio.Lock] = {}
 _TIER_LAST_LAUNCH: dict[tuple[int, str], float] = {}
 _GLOBAL_LAST_LAUNCH: dict[int, float] = {}
 _GLOBAL_COOLDOWN_UNTIL: dict[int, float] = {}
+_TIER_TOKEN_WINDOW: dict[tuple[int, str], deque[tuple[float, int]]] = {}
 _TIER_CONCURRENCY_LIMITS = {
-    "v-pro": 4,
+    "v-pro": 2,
     "v-swift": 4,
     "v-flash": 4,
 }
 _TIER_MIN_GAP_SEC = {
-    "v-pro": 1.5,
+    "v-pro": 2.0,
     "v-swift": 0.4,
     "v-flash": 0.5,
+}
+# Per-tier rolling 60s TPM soft caps (~10% headroom under v1.2 API limits: 53.3K / 66.7K / 80K).
+_TIER_TPM_SOFT_CAP = {
+    "v-pro": 48_000,
+    "v-swift": 60_000,
+    "v-flash": 72_000,
 }
 _GLOBAL_MIN_GAP_SEC = 0.45
 
@@ -48,8 +56,29 @@ def _get_tier_semaphore(tier: str) -> asyncio.Semaphore:
     return sem
 
 
-async def _pace_tier_launch(tier: str) -> None:
-    """Enforce gentle key-wide + per-tier launch spacing and shared 429 cooldown."""
+def _prune_token_window(win: deque[tuple[float, int]], now: float) -> int:
+    cutoff = now - 60.0
+    while win and win[0][0] <= cutoff:
+        win.popleft()
+    return sum(tok for _, tok in win)
+
+
+def _record_tier_tokens(tier: str, tokens: int) -> None:
+    if tokens <= 0:
+        return
+    try:
+        loop_id = id(asyncio.get_running_loop())
+    except RuntimeError:
+        return
+    key = (loop_id, tier)
+    win = _TIER_TOKEN_WINDOW.setdefault(key, deque())
+    now = time.monotonic()
+    _prune_token_window(win, now)
+    win.append((now, int(tokens)))
+
+
+async def _pace_tier_launch(tier: str, estimated_tokens: int = 0) -> None:
+    """Enforce key-wide + per-tier launch spacing, rolling 60s TPM pacing, and shared 429 cooldown."""
     loop_id = id(asyncio.get_running_loop())
     key = (loop_id, tier)
     lock = _GLOBAL_PACER_LOCKS.get(loop_id)
@@ -62,8 +91,27 @@ async def _pace_tier_launch(tier: str) -> None:
         tier_gap = _TIER_MIN_GAP_SEC.get(tier, 0.0)
         last_tier = _TIER_LAST_LAUNCH.get(key, 0.0)
         last_global = _GLOBAL_LAST_LAUNCH.get(loop_id, 0.0)
+
+        tpm_wait_until = 0.0
+        soft_cap = _TIER_TPM_SOFT_CAP.get(tier, 0)
+        if soft_cap > 0:
+            win = _TIER_TOKEN_WINDOW.setdefault(key, deque())
+            used_60s = _prune_token_window(win, now)
+            projected = used_60s + max(0, int(estimated_tokens))
+            if projected > soft_cap and win:
+                excess = projected - soft_cap
+                freed = 0
+                for ts_entry, tok_entry in win:
+                    freed += tok_entry
+                    if freed >= excess:
+                        tpm_wait_until = ts_entry + 60.05
+                        break
+                else:
+                    tpm_wait_until = win[-1][0] + 60.05
+
         target = max(
             cooldown_until,
+            tpm_wait_until,
             last_tier + tier_gap if last_tier > 0 else 0.0,
             last_global + _GLOBAL_MIN_GAP_SEC if last_global > 0 else 0.0,
         )
@@ -461,7 +509,8 @@ class ModelDispatcher:
                     if self._client is not None and not isinstance(self._client, type):
                         # Only pace real network clients (skip tiny mock delays in unit tests when base_url is example.invalid).
                         if "example.invalid" not in self.base_url:
-                            await _pace_tier_launch(tier)
+                            est_req_tok = max(1_000, len(json.dumps(messages, ensure_ascii=False)) // 3)
+                            await _pace_tier_launch(tier, estimated_tokens=est_req_tok)
                     response = await self._client.chat.completions.create(**kwargs)
             except openai.BadRequestError as exc:
                 msg = _extract_error_message(exc).lower()
@@ -566,6 +615,8 @@ class ModelDispatcher:
                     cached_tokens = int(getattr(details, "cached_tokens", 0) or 0)
 
             self.governor.record_usage(model_used, prompt_tokens, completion_tokens, cached_tokens)
+            if "example.invalid" not in self.base_url:
+                _record_tier_tokens(tier, prompt_tokens + completion_tokens)
             if log_subcall_stage:
                 self.governor.record_stage_usage(log_subcall_stage, prompt_tokens, completion_tokens, cached_tokens)
             self.governor.sync_context(self.context)

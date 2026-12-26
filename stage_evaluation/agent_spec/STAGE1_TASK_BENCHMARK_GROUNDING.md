@@ -4,7 +4,9 @@
 >
 > **Sources audited (read-only)**:
 > - Official starter kit docs & config: `kit/README.md`, `kit/track2.json`, `kit/IMAGES.txt`, `kit/RELEASE`, `kit/pyproject.toml`
-> - Official LLM API specification: `document/VNPT-AI-Hackathon-2026_LLM-API-Integration_v1.0.pdf` (12 pages, v1.0)
+> - Official LLM API specification: `document/VNPT-AI-Hackathon-2026_LLM-API-Integration_v1.2.pdf` (12 pages, v1.2, 24/12/2026 — supersedes v1.0 by adding §3.8 per-minute & daily 6:5:4 quotas and next-minute `429` guidance)
+> - Official Round 2 (Private Test) submission specification: `document/Tài_liệu_mô_tả_phương_thức_nộp_bài_Track_2_The_Builder_Vòng_2.pdf` (8 pages, v1.0, 12/2026)
+> - Operational Task EDA Report: `document/eda_report.md` (106 tasks: 100 public + 6 examples, 7 operational types × 3 difficulty tiers)
 > - Official organizer CLI & submission validator: `kit/track2/cli.py`, `kit/track2/integrity.py`, `kit/track2/pack.py`, `kit/track2/mtime.py`
 > - All **6 graded example tasks** (including `instruction.md`, `task.toml`, `environment/*`, `solution/*`, `tests/grade.py`, `tests/gold.json`, `tests/test.sh`): `kit/tasks/examples/*`
 > - All **100 ungraded public tasks** (`instruction.md`, `task.toml`, `environment/Dockerfile`, `environment/docker-compose.yaml`, `environment/desktop/*`, file inventories): `kit/tasks/public/*`
@@ -21,7 +23,7 @@
 - **Public vs Private rounds**:
   - **Public round (`RELEASE = public-100`)**: Teams run their harness locally via the organizer CLI `track2` over `kit/tasks/public/` (100 tasks, verifiers stripped), pack the job folder into `batch_<id>.zip`, and upload to the competition portal where the committee runs the hidden verifiers and publishes scores on the leaderboard.
   - **Example split (`kit/tasks/examples/`)**: 6 complete tasks (1 per domain `d1`–`d6`) shipped **with** full committee grading scripts (`tests/grade.py`, `tests/gold.json`, `btc_checks` / `btc_sheet`) and oracle solutions (`solution/solve.sh`) so teams can test and observe exact grading behavior locally.
-  - **Round 2 (Private)**: The committee runs the team's harness directly by injecting gateway credentials, base URL, and model list via Harbor/environment variables (so nothing may be hardcoded).
+  - **Round 2 (Private Test — Submission Guideline v1.0)**: Teams submit **two files on Google Drive** (`code.zip <= 1 GB` + Docker `image.tar.gz <= 2 GB`) plus their **SHA-256** checksums on the portal **only on 31/12/2026 (00:00–23:59)** (max **3 submissions**; **only the last submission counts**, unlike Round 1's keep-best leaderboard). The committee executes the team's submitted Docker image directly against hidden private tasks in a hardened, offline, read-only, non-root (`uid 65534`) container (`2 vCPU`, `4 GB RAM`), injecting `self.model_connection` and `VNPTAI_MODELS` dynamically (with `v-flash` first!). The `code.zip` source tree must match the image's `WORKDIR` harness package file-for-file and include `submission.json`, `Dockerfile`, `requirements.txt`/`pyproject.toml`, `README.md`, and `bao_cao_ky_thuat.pdf` (`<= 5` pages).
 
 ### 1.2 Repository & Kit Layout
 - `kit/track2/` — Organizer CLI (`track2 doctor`, `track2 run`, `track2 batch run`, `track2 batch resume`, `track2 submit pack`) wrapping `harbor==0.27.0` (Python >= 3.12).
@@ -84,9 +86,8 @@ Every task executes in an isolated Docker Compose stack (`task.toml` schema v1.4
    | **Attachments / Policy PDFs** | `/api/v1/attachments/<name>` | `/files/<name>` | `/tep/<name>` | `/erp/dinh-kem?ten=<name>` |
 
    - **Implication**: Every module's URLs, query parameters, form action targets (including mail send: `/mail/send` vs `/api/v1/outbox` vs `/quan-ly/thu/gui` vs `POST /erp`), HTML column names, and attachment paths vary per skin. A harness MUST NOT hardcode `/admin/...` or `/mail/send` — it should detect the skin from the prompt URL (or `GET /api/v1/me` on `mot-trang`) and follow links/forms dynamically, while Layer G read-only guards must block **all** HTTP `POST`/`PUT`/`DELETE`/`PATCH` mutations regardless of route.
-2. **Container Network Allowlist (`network_mode = "allowlist"`)**:
-   - **All 100 public tasks** and **all 6 example tasks** set `network_mode = "allowlist"`.
-   - Every task allows `["pypi.org", "files.pythonhosted.org", "deb.debian.org"]` (so `pip install` and `apt-get` work if needed), plus ONLY the specific local sidecar alias(es) required for that task:
+2. **Container Network Allowlist (`network_mode = "allowlist"`) vs. Round 2 Zero-Network**:
+   - **Round 1 (`public-100` & `examples-6`)**: All 100 public tasks and all 6 example tasks set `network_mode = "allowlist"`. Every task allows `["pypi.org", "files.pythonhosted.org", "deb.debian.org"]` (so `pip install` and `apt-get` work if needed), plus ONLY the specific local sidecar alias(es) required for that task:
      - `50x` local-only (`pypi.org`, `files.pythonhosted.org`, `deb.debian.org`) — covers 38 `CLI_DATA` + 12 `GUI_X11` tasks.
      - `23x` + `shop.local`
      - `11x` + `gui.local`
@@ -94,6 +95,7 @@ Every task executes in an isolated Docker Compose stack (`task.toml` schema v1.4
      - `4x` + `erp.local`
      - `3x` + `mail.local`
    - All other outbound internet access is blocked by Docker buildx/network policy.
+   - **Round 2 (Private Test — BREAKING CHANGE per Submission Guideline §6.1–§6.2)**: Neither the **harness container** nor the **task container** has **any** external network access — **NOT EVEN PyPI or Debian (`apt`)!** Any extra libraries, wheels, or CLI tools needed inside the task container MUST be pre-bundled inside the **harness Docker image** and transferred into the task container at runtime via `environment.upload_file` or `environment.upload_dir`. Do **not** depend on `pip install` or `apt-get` in Round 2!
 3. **Directory Layout Inside `main` (`track2-env-base`)**:
    - Output directory `/app/output` is always created in `Dockerfile` (sometimes with subdirectories like `/app/output/khoi_phuc`, `/app/output/han_che`, `/app/output/config`, `/app/output/ho_so_du_thau`).
    - Input directories vary by family — **NOT just `/app/files`, and tasks can have TWO input directories!** Exact mutually exclusive partition across all **100 public tasks** (`61 + 17 + 3 + 19 = 100`):
@@ -147,23 +149,25 @@ A harness is a Python subclass of `harbor.agents.base.BaseAgent`:
 - **Lifecycle methods**:
   - `async def setup(self, environment: BaseEnvironment) -> None`
   - `async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None`
-- **Sanctioned APIs inside `setup()` / `run()`** (strictly limited by `kit/README.md`):
-  1. `await environment.exec(command, cwd=None, env=None, timeout_sec=None, user=None)` → `ExecResult(stdout, stderr, return_code)`
-  2. `await environment.upload_file(source_path, target_path)`
-  3. `await environment.download_file(source_path, target_path)`
-  4. `self.model_connection` → `.resolved_base_url`, `.api_key`, `.model_id` (whichever entry is listed first in `VNPTAI_MODELS` — **do NOT assume index 0 / `model_id` is always `v-flash` or `v-pro`**, especially when Round 2 injects credentials/models dynamically).
-  5. `os.environ["VNPTAI_MODELS"]` → comma-separated list of all allowed model IDs; resolve tiers by name/suffix (e.g., `name.split("/")[-1]` matching `flash`/`swift`/`pro`, with fallback to `self.model_connection.model_id`) rather than positional index or hardcoded full IDs.
-  6. `self.logs_dir` → host directory where `trajectory.json` MUST be written after each step
-  7. `context` (`AgentContext`) → record `n_input_tokens`, `n_output_tokens`, `n_cache_tokens`, `model_usage`
+- **Sanctioned APIs inside `setup()` / `run()`** (strictly limited by `kit/README.md` and Round 2 Submission Guideline §6.1–§6.2):
+  1. `await environment.exec(command, cwd=None, env=None, timeout_sec=None, user=None)` → `ExecResult(stdout, stderr, return_code)` (default user in task container is `root`)
+  2. `await environment.upload_file(source_path, target_path)` & `await environment.upload_dir(source_dir, target_dir)` *(explicitly sanctioned in Round 2 §6.2 for transferring pre-bundled offline tools/packages from the harness image into the no-network task container)*
+  3. `await environment.download_file(source_path, target_path)` & `await environment.download_dir(source_dir, target_dir)`
+  4. `self.model_connection` → `.resolved_base_url`, `.api_key`, `.model_id`. **CRITICAL ROUND 2 ORDERING CHANGE (§6.1)**: In Round 2, the committee sets `VNPTAI_MODELS` in the exact order **`v-flash`, `v-swift`, `v-pro`** — so `model_connection.model_id` is **`vnptai-hackathon-2026/v-flash`** (differing from Round 1's team env config, where `v-swift` is listed first!). Any harness that calls `model_connection.model_id` directly will silently run `v-flash` in Round 2!
+  5. `os.environ["VNPTAI_MODELS"]` → comma-separated list of all allowed model IDs; **always** resolve tiers by name/suffix (`name.split("/")[-1]` matching `flash`/`swift`/`pro`, with fallback to `self.model_connection.model_id`) rather than positional index or hardcoded full IDs.
+  6. **Round 2 Gateway Proxy Whitelist (§6.1)**: Only **`POST /v1/chat/completions`** and **`GET /v1/models`** are accepted; all other gateway paths are rejected.
+  7. `self.logs_dir` → writable directory where `trajectory.json` MUST be written after each step (in Round 2, the root FS is `--read-only`, with ONLY `/tmp` [1 GB], `/work` [1 GB, `HOME`], and `self.logs_dir` writable by `uid 65534`).
+  8. `context` (`AgentContext`) → record `n_input_tokens`, `n_output_tokens`, `n_cache_tokens`, `model_usage`
 
 #### B. Organizer LLM Gateway & Models (`VNPTAI_MODELS`)
-Endpoint: `POST https://api.genai.vnpt.vn/llm/v1/chat/completions` (OpenAI Chat Completions compatible, Bearer auth using `self.model_connection.api_key`). Must use `AsyncOpenAI` (tasks run concurrently in one process) with `stream=False` (`README.md` recommends `"stream": false`).
+Endpoint: `POST https://api.genai.vnpt.vn/llm/v1/chat/completions` (OpenAI Chat Completions compatible, Bearer auth using `self.model_connection.api_key`; Round 2 proxy accepts ONLY `POST /v1/chat/completions` and `GET /v1/models`). Must use `AsyncOpenAI` (tasks run concurrently in one process) with `stream=False` (`README.md` recommends `"stream": false`).
 
-| Tier | Model ID | Intended Role | Context Limit | Reasoning Control | Special Quirks (from PDF v1.0) |
-|---|---|---|---:|---|---|
-| **V Flash** | `vnptai-hackathon-2026/v-flash` | Coding, simple tasks | **128K tokens** | `extra_body={"chat_template_kwargs": {"enable_thinking": True/False}}` (default `False`) | With `tool_choice="auto"`, often emits text instead of `tool_calls` → use `tool_choice="required"` when tool call is mandatory. |
-| **V Swift** | `vnptai-hackathon-2026/v-swift` | Most general tasks | **64K tokens** | `extra_body={"chat_template_kwargs": {"enable_thinking": True/False}}` (default `False`) | Balanced speed/capability. |
-| **V Pro** | `vnptai-hackathon-2026/v-pro` | Complex reasoning, long tool chains | **64K tokens** | `reasoning_effort`: `"low"`, `"medium"`, `"xhigh"` (omit to disable) | **`minimal`, `high`, `max` are UNSUPPORTED!** |
+| Tier | Model ID | Intended Role | Context Limit | Reasoning Control | Round 1 Quota (PDF v1.2 §3.8, 6:5:4) | Special Quirks (PDF v1.2) |
+|---|---|---|---:|---|---|---|
+| **V Flash** | `vnptai-hackathon-2026/v-flash` *(Round 2 index 0!)* | Coding, simple tasks | **128K tokens** | `extra_body={"chat_template_kwargs": {"enable_thinking": True/False}}` (default `False`) | **80,000 TPM** / **60M tokens/day** | With `tool_choice="auto"`, often emits text instead of `tool_calls` → use `tool_choice="required"` when tool call is mandatory. |
+| **V Swift** | `vnptai-hackathon-2026/v-swift` | Most general tasks | **64K tokens** | `extra_body={"chat_template_kwargs": {"enable_thinking": True/False}}` (default `False`) | **66,700 TPM** / **50M tokens/day** | Balanced speed/capability. |
+| **V Pro** | `vnptai-hackathon-2026/v-pro` | Complex reasoning, long tool chains | **64K tokens** | `reasoning_effort`: `"low"`, `"medium"`, `"xhigh"` (omit to disable) | **53,300 TPM** / **40M tokens/day** | **`minimal`, `high`, `max` are UNSUPPORTED!** Tightest per-minute & daily quota in Round 1. |
+| **Combined** | All 3 models via API key | Shared in R1; isolated per-task in R2 | — | — | **200,000 TPM · 20 RPM · 150M/day** (R1) | **Round 2 (§6.3)**: per-task isolated **30 RPM · 300,000 TPM · 5 concurrent requests** (shared across 3 models within that task). |
 
 Shared model capabilities & API rules:
 - All 3 models accept **text + base64 images** (`data:image/png;base64,...` or `image/jpeg`) in `user` or `tool` messages (~1 token per 1,024 px; 1920×1080 ≈ 2,000 tokens). **NEVER put images in `system` messages.**
@@ -189,38 +193,57 @@ Audited directly inside `vnptaihackathon/track2-env-base@sha256:3737df3e0e3b2760
 - **Harness Design Consequence**:
   - **Zero-install defaults**: use `pdftotext`/`pdftoppm` for PDFs, `libreoffice --headless` for `.xlsx` recalculation, ImageMagick `convert` (or pure-Python PNG) for image cropping/grid overlays when `PIL` is absent, Python stdlib `zipfile` + `xml.etree.ElementTree` for reading `.docx` and `.xlsx`, and `urllib`/`curl`/`jq` for HTTP/JSON.
   - **Avoid `apt-get` inside trials**: transient `deb.debian.org` failures or slow installs eat the 600s budget and are **never retried by Harbor after `agent_setup`**.
-  - **On-demand PyPI (`pip install`)**: allowlisted (`pypi.org`, `files.pythonhosted.org`) in all 100 public tasks, e.g. `openpyxl` (~200 KB pure Python, as used in `d2.tra-nhieu-ma/solution/solve.sh`) for complex `.xlsx` editing preserving styles/merged cells — keep any `pip install` minimal, pinned/fast, and strictly only when stdlib + pre-installed CLI tools are insufficient.
+  - **On-demand PyPI (`pip install`) — Round 1 ONLY!**: Allowlisted (`pypi.org`, `files.pythonhosted.org`) in Round 1's 100 public tasks, **but COMPLETELY BLOCKED in Round 2 (Private Test, §6.2 — NO PyPI, NO Debian!)**. Therefore, any pure-Python helper package needed inside the task container (such as `openpyxl` for complex `.xlsx` editing preserving styles/merged cells) **must be bundled offline inside the Round 2 harness Docker image** (e.g., as wheels or vendored pure-Python dirs under `WORKDIR`) and copied into the task container via `environment.upload_file` / `environment.upload_dir`!
 
 ### 2.4 Allowed & Forbidden Actions ("What Is Allowed Actions")
 
 | Category | Allowed | Strictly Forbidden (Disqualification or 0 Score) |
 |---|---|---|
-| **Host / Sandbox** | `environment.exec`, `upload_file`, `download_file`, `self.model_connection`, `VNPTAI_MODELS`, `self.logs_dir`. | Reading host files, invoking `docker` CLI, accessing any external network other than the organizer LLM gateway (and allowlisted PyPI/Debian inside container). |
-| **LLM Calls** | Any combination/routing across the 3 listed models in `VNPTAI_MODELS` through the organizer gateway using the team key. | Calling any model outside `VNPTAI_MODELS` or bypassing the organizer gateway (**disqualification**). Hardcoding API key/URL/model names. |
+| **Host / Sandbox** | `environment.exec`, `upload_file`, `upload_dir`, `download_file`, `download_dir`, `self.model_connection`, `VNPTAI_MODELS`, `self.logs_dir` (plus `/tmp` [1 GB] and `/work` [1 GB, `HOME`] in Round 2). | Reading host files, invoking `docker` CLI, accessing any external network other than the organizer LLM gateway (and allowlisted PyPI/Debian inside container **in Round 1 only**; zero internet in Round 2). Writing outside `/tmp`, `/work`, `self.logs_dir` in Round 2 (`--read-only`, `uid 65534`). |
+| **GUI Anti-Cheat (Round 2 §6.2 & §9)** | Solving GUI tasks strictly via screen interaction (screenshots + mouse/keyboard actions). | **Solving GUI tasks without going through the screen** (bypassing UI) or hardcoding answers — **disqualification offense** (even if discovered post-run, team is removed from leaderboard). |
+| **LLM Calls** | Any combination/routing across the 3 listed models in `VNPTAI_MODELS` through the organizer gateway (`POST /v1/chat/completions`, `GET /v1/models`) using the team key. | Calling any model outside `VNPTAI_MODELS` or bypassing the organizer gateway (**disqualification**). Hardcoding API key/URL/model names. Calling non-whitelisted gateway paths in Round 2. |
 | **Container Inputs (E3)** | Reading input directories (`/app/files`, `/app/du_lieu_cu`, `/app/chia_se`, `/app/logs`, `/app/backup`, `/app/config`, `/app/ho_so`). Copying valid files to `/app/output/...` when instructed. | Modifying, renaming, deleting, or adding files in input directories; altering their permissions or mtimes (e.g., `chmod`, `touch`, `chattr`); overwriting `/app/.session` (e.g., via `curl -c`) or `/app/.gui_token`. Triggers **E3 hard gate failure → 0 score**. |
 | **Web / Mail / ERP / GUI Mutations (E1)** | Only the exact mutations authorized by the task prompt and policy docs for **in-scope** records (e.g., approving/rejecting target department/week items, updating specified SKUs/orders, sending exactly 1 reply per eligible recipient with `in_reply_to`). | Any write on read-only tasks; touching out-of-scope departments/weeks/tickets/orders; duplicate emails; closing refused tickets when instructed not to; modifying customer/invoice master records. Triggers **`diff.violations(allowed_changes)` hard gate failure → 0 score**. |
 | **Kit & Job Integrity** | Running `track2 batch run`, `track2 batch resume`, `track2 submit pack`. | Modifying `kit/track2.json`, any file under `kit/tasks/`, or any completed job directory under `kit/jobs/` (result/output/trajectory tampering violates competition rules). Merging trials from different batches into one submission. |
 
 ### 2.5 Constraints ("What Are Constraints")
-1. **Wall-Clock Timeouts** (from `task.toml` across all 100 public tasks):
-   - `agent.timeout_sec = 600.0` (10 minutes) for **100/100** public tasks and **6/6** example tasks.
+1. **Wall-Clock Timeouts** (from `task.toml` across all 100 public tasks & Harbor `0.27.0`):
+   - `BaseAgent.setup()` has its own separate **`360.0s`** timeout (`DEFAULT_SETUP_TIMEOUT_SEC`, raises `AgentSetupTimeoutError`), whereas `agent.timeout_sec = 600.0` (10 minutes) wraps **only** `BaseAgent.run()` (raises `AgentTimeoutError`) for **100/100** public tasks, **6/6** example tasks, and Round 2 (`task.toml`). Neither timeout is ever retried.
    - `environment.build_timeout_sec = 600.0`.
    - `verifier.timeout_sec = 120.0` (92 public tasks) or `180.0` (8 spreadsheet-heavy `d2` tasks: `cong-theo-thang`, `dien-gia-tri`, `max-theo-nhom`, `tach-thanh-dong`, plus example `d2.tra-nhieu-ma`).
-   - **SDK timeout warning** (PDF §4.2): `openai` SDK default timeout is 10 minutes — equal to the entire task timeout! Always set a per-request timeout (e.g., `<= 90–120s`) and bound retries so a single hung call cannot kill the trial.
-2. **Token Quota**:
-   - **150,000,000 (150M) tokens total** across all 3 models per team API key (shared across dev runs + official batches; HTTP `429` when exceeded).
-   - Implication: A 100-task batch averaging **1.5M tokens/trial** would exhaust the entire team quota in a single batch; target average should be well under ~150K–300K tokens/trial to allow multiple full batches and iteration.
+   - **SDK timeout warning** (PDF v1.2 §4.2): `openai` SDK default timeout is 10 minutes — equal to the entire task timeout! Always set a per-request timeout (e.g., `<= 90–120s`) and bound retries (with `timeout=120, max_retries=2`, one call can take up to 6 minutes).
+2. **Token & Rate Quotas — Round 1 vs. Round 2**:
+   - **Round 1 Shared Team API Key Quota (PDF v1.2 §3.2 & §3.8)**:
+     - **200,000 tokens/minute (TPM)** and **20 requests/minute (RPM)** shared across all 3 models and all parallel tasks (`-n`), reset every minute.
+     - **150,000,000 (150M) tokens/day (TPD)** shared across all 3 models.
+     - When using all 3 models, tokens are allocated in a **6:5:4 ratio**:
+       - **V Flash**: **80,000 TPM** · **60M tokens/day**
+       - **V Swift**: **66,700 TPM** · **50M tokens/day**
+       - **V Pro**: **53,300 TPM** · **40M tokens/day**
+     - Exceeding either TPM or RPM returns `HTTP 429`. Because the OpenAI SDK only waits a few seconds before retrying (often still inside the exhausted minute), the harness should catch `openai.RateLimitError` and **wait until the next minute** before retrying, and reduce `-n` or context size if `429` occurs frequently.
+   - **Round 2 Per-Task Isolated Quota (Submission Guideline §6.3)**:
+     - Each task gets its **own isolated quota** (NOT shared with other tasks): **30 requests/minute (RPM)**, **300,000 tokens/minute (TPM)**, and **5 concurrent requests**, shared across all 3 models within that task.
+     - Exceeding any limit — **including > 5 concurrent requests** — returns `HTTP 429`.
+     - **NO BTC reruns**: BTC does **not** rerun tasks for gateway errors (`429`, `5xx`, disconnect) or timeouts; all retry sleep time counts against the task's `task.toml` timeout.
+     - **Token Efficiency Score (`điểm hiệu quả token`)**: Counted strictly from **successful gateway responses**; requests failing with `429`, `5xx`, or disconnect are NOT counted toward token spend.
 3. **Context Window**: `128K` (`v-flash`), `64K` (`v-swift`, `v-pro`). Overflow returns HTTP `400` (`bad_request`).
-4. **HTTP 500 Ambiguity** (PDF §3.7): HTTP `500` (`http_500`/`internal_error`) is returned for **both** invalid parameters AND model/server faults — inspect `error.message` before retrying.
-5. **Submission & Packing Limits** (`kit/track2/pack.py` & `kit/README.md`):
+4. **HTTP 500 Ambiguity** (PDF v1.2 §3.7): HTTP `500` (`http_500`/`internal_error`) is returned for **both** invalid parameters AND model/server faults — inspect `error.message` before retrying.
+5. **Round 1 Submission & Packing Limits** (`kit/track2/pack.py` & `kit/README.md`):
    - Max zip size: **`200 MB`** (`MAX_ZIP_BYTES = 200 * 10**6`). Large screenshots or verbose logs in `self.logs_dir` can bloat the zip and cause `track2 submit pack` to reject it!
-   - Max **5 submissions per day** (Vietnam time, UTC+7).
+   - Max **5 submissions per day** (Vietnam time, UTC+7); leaderboard keeps best batch.
    - **Zero secrets**: `pack.find_secret()` scans **every byte of every file** in the job directory for the team gateway key; any match blocks packing.
    - **Strict 1 trial per task**: Duplicate trials for any task cause **entire batch rejection**; missing tasks score 0; mismatched `job_id` or `task_checksum` scores 0.
    - **Single-use `batch_id`**: Once accepted by the portal, a `batch_id` cannot be reused (even if rejected at config verification).
    - **Mandatory `agent/trajectory.json`**: Every trial must write `trajectory.json` inside `self.logs_dir` after each step, containing model response content and response `id` (`chatcmpl-...`). Missing `trajectory.json` renders the trial invalid.
-6. **Hardware / Local Disk** (`kit/track2/cli.py`): Linux x86_64 (or WSL), >= 8 GB RAM, >= **30 GB** free disk (`MIN_FREE_GB = 30`).
-7. **Docker BuildKit `mtime` Gotcha** (`kit/track2/mtime.py`): Because every task builds from a folder named `environment/`, `track2` deterministically pins file mtimes from content SHA-256 before running Harbor so Docker BuildKit does not serve stale files from a previous task. Always launch via `track2` (never raw `harbor`).
+6. **Round 2 (Private Test) Packaging & Container Limits** (Submission Guideline §1–§9):
+   - **Window & Attempts**: **31/12/2026, 00:00–23:59** only; max **3 submissions**; **ONLY the last submission counts** (no edits/additions after 23:59).
+   - **Delivery**: Two files on Google Drive ("Anyone with the link" viewer, direct file link `https://drive.google.com/file/d/...`, NOT folder link) + exact `sha256sum` on portal (never delete or replace Drive files post-submission):
+     - `code.zip` (**<= 1 GB**): must contain `submission.json` (`{"agent_import_path": "pkg.mod:Cls"}`) at root, harness source matching image `WORKDIR` file-for-file, `Dockerfile`, `requirements.txt` or `pyproject.toml` (with `harbor==0.27.0`), `README.md`, and `bao_cao_ky_thuat.pdf` (**<= 5 pages** at root: team info, harness overview, external OSS/frameworks + licenses, Round 1 public score, commitment). **Zero secrets or team credentials files.**
+     - `image.tar.gz` (**<= 2 GB**): exactly **1** Docker image (`docker save <img:tag> | gzip > image.tar.gz`), **`linux/amd64`**, **Python 3.12**, **`harbor==0.27.0`**, mandatory **`WORKDIR`** readable by `uid 65534`, custom name (must NOT start with `btc-` or `doi/`, nor use base names like `python`/`ubuntu`), **NO `VOLUME`**, all dependencies pre-installed (`ENTRYPOINT`/`CMD` ignored; COPY only the harness package dir, never the whole `kit/` dir).
+   - **Harness Container Sandbox (§6.1)**: Dedicated container per task, `--network none` (except gateway proxy), `--read-only` root FS except **`/tmp` (1 GB tmpfs)**, **`/work` (1 GB tmpfs, `HOME=/work`)**, and **`self.logs_dir`**, non-root **`uid 65534:65534`**, `--cap-drop ALL`, `--security-opt no-new-privileges`, **`2 vCPU`**, **`4 GB RAM`** (writes to `/tmp` and `/work` count toward the 4 GB RAM!).
+   - **Mandatory Self-Check (§7)**: Must pass BTC's exact hardened `docker run --rm --network none --read-only --user 65534:65534 --tmpfs /tmp:size=1g --tmpfs /work:size=1g -e HOME=/work --cap-drop ALL --security-opt no-new-privileges --memory 4g --cpus 2 -e LITELLM_LOCAL_MODEL_COST_MAP=True ...` import check (`OK 3.12.x harbor 0.27.0`) and `docker image inspect` (`amd64 <WORKDIR>`).
+7. **Hardware / Local Disk (Round 1)** (`kit/track2/cli.py`): Linux x86_64 (or WSL — Round 2 packaging commands on Windows MUST run in WSL Ubuntu, not PowerShell/CMD), >= 8 GB RAM, >= **30 GB** free disk (`MIN_FREE_GB = 30`).
+8. **Docker BuildKit `mtime` Gotcha** (`kit/track2/mtime.py`): Because every task builds from a folder named `environment/`, `track2` deterministically pins file mtimes from content SHA-256 before running Harbor so Docker BuildKit does not serve stale files from a previous task. Always launch via `track2` (never raw `harbor`).
 
 ### 2.6 Termination Conditions ("What Are Termination Conditions")
 A trial terminates under one of five outcomes in Harbor + `track2`:
@@ -236,16 +259,18 @@ A trial terminates under one of five outcomes in Harbor + `track2`:
      - `openai.APITimeoutError` subclasses `APIConnectionError`, so its `type(e).__name__` is `"APITimeoutError"` → **NOT retried by Harbor or `track2 batch resume`!** Harnesses MUST catch `APITimeoutError` and re-raise an exception whose exact class name is `APIConnectionError` (e.g., `openai.APIConnectionError(request=e.request)`).
      - Raw HTTP `503` in the `openai` SDK raises `APIStatusError` (`type(e).__name__ == "APIStatusError"`) → **NOT retried!** Harnesses MUST map HTTP `503` to an exception literally named `ServiceUnavailableError`.
    - **Fresh containers & DBs on every retry (NO dirty-state reuse)**: On failure, `Trial._finalize()` always runs `DockerEnvironment.stop(delete=True)` (`docker compose down --rmi local --volumes --remove-orphans`), then `TrialQueue` deletes `trial_dir` (`shutil.rmtree`), sleeps (`min_wait_sec=1.0`, `wait_multiplier=1.0`, i.e., **only ~1s backoff**), and instantiates a brand-new `Trial.create()` with fresh containers and freshly seeded SQLite DBs. Retrying never inherits dirty DB writes (so it cannot trip an E1 gate from an earlier attempt), **but** because Harbor's default retry sleep is only 1s, harnesses should still perform local exponential backoff before re-raising so a brief outage doesn't burn all 2 Harbor retries in 2 seconds.
-   - **Transient RPM `429` vs Exhausted 150M Key Quota**: PDF §3.7 documents HTTP `429` for *both* transient rate limits and key quota exhaustion without separate guaranteed `error.code` values (`"Vượt hạn mức hoặc gửi quá nhanh"`). Harnesses must inspect `error.message` / `Retry-After` on `429`: if `error.message` signals permanent quota/budget exhaustion (e.g., `quota`, `hạn mức`, `budget`, `insufficient_quota`, `exhausted`, or persistent `429` across models with no `Retry-After`), do **not** keep letting `RateLimitError` trigger 2 more futile Docker retries on a dead key — abort fast with a non-retryable exception (e.g., `BudgetExceededError`, which is in Harbor's `default_retry_exclusions`).
+   - **Per-Minute vs. Daily `429` Handling (PDF v1.2 §3.8 & Round 2 §6.3)**:
+     - In **Round 1**, HTTP `429` occurs on exceeding `200K TPM` (`80K` Flash / `66.7K` Swift / `53.3K` Pro), `20 RPM`, or daily `150M TPD` (`60M / 50M / 40M`). Because per-minute limits reset at the next minute boundary, harnesses should catch `RateLimitError` and wait until the next minute (or `Retry-After`) instead of letting the SDK fire rapid 2–5s retries inside the same exhausted minute; only if `error.message` signals daily/permanent quota exhaustion (e.g., `quota`, `hạn mức`, `budget`, `insufficient_quota`, `exhausted`, or persistent `429` past minute reset across models) should the harness abort fast with `BudgetExceededError` instead of burning `INFRA_RETRIES=2` whole-trial retries.
+     - In **Round 2**, **BTC does NOT rerun tasks on gateway errors (`429`, `5xx`, disconnect) or timeouts (§6.3)**! The harness itself MUST absorb transient `429`/`5xx`/disconnect errors gracefully with bounded in-process retry/backoff (and keep concurrent in-flight requests `<= 5`, RPM `<= 30`, TPM `<= 300K`) while respecting the remaining `task.toml` wall-clock budget.
 4. **Harness Error / Uncaught Non-Infra Exception**: **NEVER retried**; trial ends immediately and scores **0** (unless partial state happens to pass, though usually fails).
 5. **Pre-Agent Environment Setup Failure** (`ENV_ERRORS = RuntimeError, EnvironmentStartTimeoutError, HealthcheckError, OSError` when `environment_setup` exists and `agent_setup` does NOT exist): `track2 batch resume` deletes the failed trial directory and re-runs it; if the same error happens *after* `agent_setup`, it is treated as a harness bug and NOT retried. `CancelledError` (e.g., Ctrl-C) is also retried by `track2 batch resume`.
 
 ### 2.7 Success Criteria ("What Is Success Criteria" — Docs vs Committee Code)
 
-#### What the Committee States in Docs (`kit/README.md`)
+#### What the Committee States in Docs (`kit/README.md` & Round 2 Guideline)
 - Scoring depends **solely on final state** (`/app/output` files, web/DB/GUI state), never on agent text output.
-- Leaderboard keeps each team's **highest-scoring batch** (submitting a lower batch never drops rank).
-- Trials without `trajectory.json`, with tampered `task_checksum`, or from another `batch_id` score **0**.
+- **Round 1**: Leaderboard keeps each team's **highest-scoring batch** (submitting a lower batch never drops rank; max 5 submissions/day). Trials without `trajectory.json`, with tampered `task_checksum`, or from another `batch_id` score **0**.
+- **Round 2 (Private Test)**: Max 3 submissions on 31/12/2026 (`00:00–23:59`); **only the last submission counts**. **Token efficiency score (`điểm hiệu quả token`)** is computed from **successful gateway responses only** (`429`, `5xx`, and disconnected requests are excluded). Non-graded / disqualification cases (§9): unreachable Drive link, SHA-256 mismatch, missing/unimportable `submission.json`, image violating §5, `code.zip` vs image source mismatch, unauthorized AI models/services, hardcoded answers, or **solving GUI tasks without using the screen** (disqualified even if discovered post-run).
 - **Batch-level leaderboard aggregation (unweighted vs domain-weighted)**: **Not explicitly specified** in `kit/README.md`, `kit/track2/*.py`, `track2.json`, or the LLM API PDF (portal-side aggregation happens after uploading `batch_<id>.zip`). Harbor's default `JobResult` metric is the **unweighted mean** across all 100 tasks (`1%` each); note that the 6 domains are nearly uniform (`17, 17, 17, 16, 16, 17`), so unweighted mean vs equal-domain macro-average differs by at most `0.33–0.67` percentage points per domain. Confirm on the competition portal/rules if exact tie-breaking matters.
 
 #### What the Committee Actually Implements in Verifier Code (`tests/grade.py`, `btc_checks`, `btc_sheet`)
@@ -295,7 +320,24 @@ Verified directly from `/opt/btc/btc_checks/{grader.py, evidence.py, sheet.py}` 
 ## 4. Complete Catalog of All 100 Public Tasks (6 Domains, 37 Families)
 
 Domain counts: **`d1`: 17 | `d2`: 17 | `d3`: 17 | `d4`: 16 | `d5`: 16 | `d6`: 17 = 100 tasks**.
-All 100 tasks have `agent.timeout_sec = 600.0`, `base_image = track2-env-base`, and `network_mode = "allowlist"`.
+All 100 tasks have `agent.timeout_sec = 600.0`, `base_image = track2-env-base`, and `network_mode = "allowlist"` (Round 1; offline in Round 2).
+
+### 4.0 Operational Task Type × Difficulty & Signal Distribution (`document/eda_report.md`)
+Cross-mapping the 4 container topologies into the **7 operational task types × 3 difficulty tiers** across all `106` tasks (`100` public + `6` examples):
+
+| Container Topology | Operational Type (`eda_report.md`) | Easy | Medium | Hard | Public Total | Examples (`all Easy!`) | Complexity Score Range (Easy / Med / Hard) |
+|---|---|---:|---:|---:|---:|---:|---|
+| **`CLI_DATA` (38)** | `CLI-Tabular` | 4 | 5 | 4 | 13 | 1 | `<= 7.33` / `<= 9.27` / `<= 16.34` |
+| | `CLI-Ops-Files` | 6 | 6 | 5 | 17 | 1 | `<= 17.73` / `<= 25.43` / `<= 28.70` |
+| | `CLI-Vision-Doc` | 3 | 3 | 2 | 8 | 1 | `<= 8.50` / `<= 12.99` / `<= 15.44` |
+| **`BIZ_HTTP` (39)** | `WebAPI-Single` | 10 | 10 | 10 | 30 | 3 | `<= 18.04` / `<= 20.11` / `<= 25.20` |
+| | `WebAPI-Multi` (`shop+mail`) | 3 | 3 | 3 | 9 | 0 | `<= 22.56` / `<= 24.96` / `<= 31.78` |
+| **`GUI_HTTP` (11)** | `GUI-Desktop` | 4 | 4 | 3 | 11 | 0 | `<= 13.27` / `<= 17.85` / `<= 18.49` |
+| **`GUI_X11` (12)** | `GUI-X11` | 4 | 4 | 4 | 12 | 0 | `<= 6.53` / `<= 11.51` / `<= 14.02` |
+| **Total** | **7 Operational Types** | **34** | **35** | **31** | **100** | **6** | **All 6 examples are `Easy` (`4.81`–`17.45`)!** |
+
+- **Public-100 Modality & Signal Totals (`eda_report.md`)**: `396` PDFs, `136` images (`.png`/`.jpg`), `79` logs/archives (`.gz`/`.log`/`.1`), `74` `.txt`, `50` SQL seeds (`seed.sql`), `40` config/JSON, `33` `.csv`, `25` Excel (`.xlsx`/`.xls`), `16` `.xml`, `14` Word (`.docx`); **`60`** tasks with policy PDF, **`51`** state-mutating tasks, **`24`** with addendum/override signals, **`19`** with email reply, and **`18`** with visual stamp/handwriting checks.
+- **Within-Template Difficulty Spread**: Instances of the exact same template vary sharply in file count, seed lines, and complexity score — widest spreads: `d5.don-hang-b2b` (`12.66`→`29.78`, spread `17.12`), `d5.tra-cuu-bao-hanh` (`14.68`→`31.78`, spread `17.10`), `d3.don-thu-muc-chung` (`12.96`→`26.93`, spread `13.97`), and `d3.phan-tich-nhat-ky` (`13.64`→`25.43`, spread `11.79`). Passing `6/6` examples only validates the `Easy` tier (`<= 17.45`), so pilot testing must stratify by **instance-level difficulty** as well as topology!
 
 ### Domain `d1` — Operations, Inventory, Pricing & Voucher Approvals (17 tasks, 4 families)
 
@@ -380,12 +422,14 @@ Any agent continuing work on the harness (across `E-T-C-L-O-V-G`) should treat t
 6. **Two-Cliff Scoring Curve (`reward = G * (0.5*P + 0.5*F)`)**:
    - **Cliff 1 (`G` hard gates)**: A single out-of-scope DB edit, extra email, wrong `in_reply_to`, extra CSV row, modified non-target Excel cell, extra Excel sheet, or touched input file fails `g.gate(...)` (`G = 0`) and collapses the entire task to `0.0`.
    - **Cliff 2 (`F` required-check bonus)**: Missing even **one** `required=True` check leaves partial credit (`0.5 * P`, capped `< 0.50`) intact, but forfeits the entire `0.50` full-completion bonus `F`. Finishing the last 10% cleanly more than doubles a task's score (`0.45 → 1.00`), while preserving `G = 1` on a partial emergency flush saves up to `~0.49` instead of `0.0`.
-7. **Excel Formula Verification Uses LibreOffice (`btc_sheet.grade`)**: Formulas are permitted, and the verifier recalculates via LibreOffice — EXCEPT tasks like `d2.bang-cong-luong` explicitly warn *"ô phải chứa giá trị (nếu dùng công thức thì lưu kèm giá trị đã tính)"*, so saving LibreOffice-recalculated `.xlsx` files directly to `/app/output/` (or writing computed numeric values) is essential. **`libreoffice`/`soffice` is already pre-installed in `track2-env-base`** (never `apt-get install libreoffice`), whereas `openpyxl`/`pandas` are NOT pre-installed (use stdlib XML for read-only inspection and minimal `pip install openpyxl` only when editing complex workbooks).
+7. **Excel Formula Verification Uses LibreOffice (`btc_sheet.grade`) — Split by Workbook Mode & Round 2 Offline Bundling**: Formulas are permitted and the verifier recalculates via LibreOffice — **EXCEPT** from-scratch workbooks like `d2.bang-cong-luong` (`bang_luong.xlsx`) explicitly warn *"ô phải chứa giá trị (nếu dùng công thức thì lưu kèm giá trị đã tính)"*, so writing computed numeric values directly in Python (or saving LibreOffice-recalculated cached values on from-scratch outputs) is essential. Conversely, on **in-place template workbooks** (`/app/output/data.xlsx` on `d2.cong-theo-thang`, `d2.dien-gia-tri`, `d2.max-theo-nhom`, `d2.tach-thanh-dong`), run LibreOffice strictly **read-only** into `/tmp/work/recalc/` to check for `#REF!`/`#VALUE!`/`#NAME?` errors — never blindly overwrite `/app/output/data.xlsx` with LibreOffice output, which can alter XML/merged cells and trip `khong_sua_o_ngoai_vung`. **`libreoffice`/`soffice` is already pre-installed in `track2-env-base`** (never `apt-get install libreoffice`), whereas `openpyxl`/`pandas` are NOT pre-installed — and because **Round 2 blocks PyPI/Debian inside task containers**, bundle any needed pure-Python packages (like `openpyxl`) inside the harness Docker image and transfer via `upload_file`/`upload_dir` rather than relying on `pip install`.
 8. **Multimodal + Semantic Traps Are Pervasive**:
    - Checkmark (`✓`) vs cross (`✗`) tables in PDFs/images (`d3.ra-soat-du-lieu-ca-nhan`, `d5.ho-so-du-thau`, `d5.tra-cuu-bao-hanh`).
    - Handwritten digits vs written words (`d4.hoa-don-viet-tay` — words win).
    - Blurred fields requiring exact literal `không đọc được` (`d4.tim-hoa-don`, `d4.tong-theo-cua-hang`, `d4.xem-tim-hoa-don`) and look-alike store names.
-   - Red stamp & signature presence checks (`d1.duyet-phieu-chi-gui`, `d5.cap-nhat-thong-tin-khach`, `d5.chon-nha-cung-cap`).
-   - Free-text Vietnamese semantic notes (`d2.cong-theo-thang`, `d2.dien-gia-tri`, `d2.max-theo-nhom`, `d2.tach-thanh-dong`) and revoking/superseding emails (`d2.duyet-thanh-toan-ncc`, `d5.don-hang-b2b`).
+   - Red stamp & signature presence checks (`d1.duyet-phieu-chi-gui`, `d5.cap-nhat-thong-tin-khach`, `d5.chon-nha-cung-cap` — `18` public tasks total).
+   - Free-text Vietnamese semantic notes (`d2.cong-theo-thang`, `d2.dien-gia-tri`, `d2.max-theo-nhom`, `d2.tach-thanh-dong`) and revoking/superseding emails (`d2.duyet-thanh-toan-ncc`, `d5.don-hang-b2b` — `24` addendum/override tasks total).
    - Massive multi-file synthesis (`d3.phan-tich-nhat-ky` has ~50 PNG/PDF rule attachments + `.gz` logs; `d3.khoi-phuc-sao-luu` has ~43 files incl. `.wh.*` whiteouts & corrupted tarballs).
-9. **Quota & Zip Budget Math**: 150M total tokens across all 3 models + 200 MB zip limit + 600s/trial + 5 submissions/day. Always scrub base64 images from `trajectory.json` and avoid saving full-res PNGs into `self.logs_dir`.
+9. **Quota, Token Efficiency & Round 2 Sandbox Math**:
+   - **Round 1 (PDF v1.2 §3.8)**: `200K TPM` + `20 RPM` shared, **`150M tokens/day`** in **6:5:4 split** (`V Flash 80K/60M`, `V Swift 66.7K/50M`, `V Pro 53.3K/40M`); `429` should wait until the next minute; `200 MB` zip cap; `5` submissions/day (keep-best); `600s`/trial. Always scrub base64 images from `trajectory.json` and avoid saving full-res PNGs into `self.logs_dir`.
+   - **Round 2 (Submission Guideline v1.0)**: **Per-task** `30 RPM`, `300K TPM`, **`5` concurrent requests** (no BTC reruns on `429`/`5xx`/disconnect/timeout!); **token efficiency score (`điểm hiệu quả token`)** counted on successful calls only; **`VNPTAI_MODELS` starts with `v-flash`**; `--read-only` root FS (`uid 65534`, `2 vCPU`, `4 GB RAM` incl. `/tmp` & `/work`); **task container has NO PyPI/Debian**; **GUI tasks MUST ONLY be solved via screen** (violation = disqualification); submit `code.zip` (`<= 1 GB`) + `image.tar.gz` (`<= 2 GB`) on **31/12/2026 (`00:00–23:59`, max 3 attempts, last counts)**.
