@@ -1,123 +1,155 @@
-"""Stage 1: Zero-LLM container prober (<2s) and modular skill selector (<=2 cards)."""
+"""Stage 1: Zero-LLM single-bundle container prober with Stage 2 live readiness checks."""
 
 from __future__ import annotations
 
+import base64
+import gzip
 import json
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 from harbor.environments.base import BaseEnvironment
 
+from ..container_pkg import load_bundle
 from ..control_plane.container_io import upload_text
-from .container_scripts import (
-    EXTRACT_HELPERS_SCRIPT,
-    GUI_DRIVER_SCRIPT,
-    POST_AUDIT_SCRIPT,
-    PROBE_SCRIPT,
-)
+from ._json_utils import extract_last_json_object
 
-_SKILLS_DIR = Path(__file__).resolve().parent.parent / "skills"
+_NO_OUTPUT_REQUIRED_PATTERNS = (
+    "không cần ghi file",
+    "không cần tạo file",
+    "không cần ghi tệp",
+    "không cần ghi gì ở đó",
+    "no output file required",
+)
 
 
 @dataclass
 class EnvManifest:
+    """Structured Stage 1 environment discovery & Stage 2 live readiness manifest."""
+
     topology: str = "CLI_DATA"
     gui_http: bool = False
     gui_x11: bool = False
     has_session_cookie: bool = False
     hosts: list[str] = field(default_factory=list)
+    host_ips: dict[str, Any] = field(default_factory=dict)
+    instruction_urls: list[str] = field(default_factory=list)
+    readiness: dict[str, Any] = field(default_factory=dict)
+    input_dirs: list[str] = field(default_factory=list)
     input_files: list[dict[str, Any]] = field(default_factory=list)
     input_hash_count: int = 0
+    scanned_pdfs: list[str] = field(default_factory=list)
+    pdf_extract_capped: bool = False
+    pdf_extract_skipped: int = 0
+    requires_output_files: bool = True
     existing_outputs: list[str] = field(default_factory=list)
     policy_docs: list[dict[str, Any]] = field(default_factory=list)
     xlsx_docs: list[dict[str, Any]] = field(default_factory=list)
+    portal_map: list[dict[str, Any]] = field(default_factory=list)
     capabilities: dict[str, Any] = field(default_factory=dict)
+    probe_error: str | None = None
+    probe_elapsed_sec: float = 0.0
     raw: dict[str, Any] = field(default_factory=dict)
 
     @property
     def is_gui(self) -> bool:
         return self.topology in ("GUI_HTTP", "GUI_X11")
 
-
-def select_skills(manifest: EnvManifest, instruction: str, max_skills: int = 2) -> list[tuple[str, str]]:
-    """Select at most `max_skills` concise skill cards matching topology, files, and instruction."""
-    low_instr = instruction.lower()
-    exts = {str(f.get("ext", "")).lower() for f in manifest.input_files}
-    paths = " ".join(str(f.get("path", "")).lower() for f in manifest.input_files)
-
-    scored: list[tuple[int, str]] = []
-    if manifest.is_gui:
-        scored.append((100, "gui_desktop.md"))
-    if manifest.topology == "BIZ_HTTP" or any(h in manifest.hosts for h in ("shop.local", "mail.local", "erp.local")):
-        scored.append((90, "biz_http.md"))
-    if ".xlsx" in exts or "xlsx" in low_instr or "excel" in low_instr or "bảng tính" in low_instr:
-        scored.append((80, "excel_calc.md"))
-    if (
-        "du_lieu_cu" in paths
-        or any(k in low_instr for k in ("tcvn3", "vni-windows", "viscii", "cp1258", "bảng mã"))
-    ):
-        scored.append((85, "vn_encoding.md"))
-    if (
-        any(e in exts for e in (".png", ".jpg", ".jpeg"))
-        or any(k in low_instr for k in ("hóa đơn", "hoa_don", "ảnh", "chứng từ", "con dấu", "chữ ký"))
-    ):
-        scored.append((70, "invoice_ocr.md"))
-
-    scored.sort(key=lambda item: (-item[0], item[1]))
-    chosen: list[tuple[str, str]] = []
-    seen: set[str] = set()
-    for _, fname in scored:
-        if fname in seen:
-            continue
-        p = _SKILLS_DIR / fname
-        if p.is_file():
-            chosen.append((fname, p.read_text(encoding="utf-8").strip()))
-            seen.add(fname)
-        if len(chosen) >= max_skills:
-            break
-    return chosen
+    @property
+    def readiness_ok(self) -> bool:
+        return bool(self.readiness.get("ok", False)) if self.readiness else (self.probe_error is None)
 
 
-async def upload_container_helpers(env: BaseEnvironment) -> None:
-    """Install all container helper scripts into /tmp/work/ via upload_file."""
-    await env.exec(
-        "mkdir -p /tmp/work/extracted /tmp/work/bookmarks /tmp/work/gui /tmp/work/recalc /tmp/work/solvers",
-        timeout_sec=15,
+def instruction_requires_output_files(instruction: str) -> bool:
+    low = (instruction or "").lower()
+    return not any(p in low for p in _NO_OUTPUT_REQUIRED_PATTERNS)
+
+
+def _build_bootstrap_script(instruction: str) -> str:
+    """Pack all container_pkg/*.py modules into a single gzip-compressed bootstrapper."""
+    bundle = load_bundle()
+    raw = json.dumps(bundle, ensure_ascii=False).encode("utf-8")
+    b64 = base64.b64encode(gzip.compress(raw, compresslevel=6)).decode("ascii")
+    instr_b64 = base64.b64encode((instruction or "").encode("utf-8")).decode("ascii")
+    return (
+        "import base64, gzip, json, os, pathlib\n"
+        "work = pathlib.Path('/tmp/work')\n"
+        "for sub in ('extracted', 'bookmarks', 'gui', 'recalc', 'solvers', 'ocr_pages', 'staged_output'):\n"
+        "    (work / sub).mkdir(parents=True, exist_ok=True)\n"
+        f"(work / 'instruction.txt').write_bytes(base64.b64decode('{instr_b64}'))\n"
+        f"data = json.loads(gzip.decompress(base64.b64decode('{b64}')).decode('utf-8'))\n"
+        "for name, src in data.items():\n"
+        "    p = work / name\n"
+        "    p.write_text(src, encoding='utf-8')\n"
+        "    os.chmod(p, 0o755)\n"
     )
-    await upload_text(env, "/tmp/work/probe.py", PROBE_SCRIPT, executable=True)
-    await upload_text(env, "/tmp/work/extract_helpers.py", EXTRACT_HELPERS_SCRIPT, executable=True)
-    await upload_text(env, "/tmp/work/gui_driver.py", GUI_DRIVER_SCRIPT, executable=True)
-    await upload_text(env, "/tmp/work/post_audit.py", POST_AUDIT_SCRIPT, executable=True)
 
 
-async def run_prober(env: BaseEnvironment, instruction: str) -> tuple[EnvManifest, list[tuple[str, str]]]:
-    """Upload helpers, execute zero-LLM Stage 1 prober, and select <=2 matching skills."""
-    await upload_container_helpers(env)
-    res = await env.exec("python3 /tmp/work/probe.py", timeout_sec=20)
+async def run_prober(
+    env: BaseEnvironment,
+    instruction: str,
+    *,
+    timeout_sec: int = 45,
+) -> EnvManifest:
+    """Upload container_pkg bundle (1 upload + 1 exec) and run Stage 1/2 prober loudly."""
+    bootstrap = _build_bootstrap_script(instruction)
+    try:
+        await env.exec("mkdir -p /tmp/work", timeout_sec=10)
+    except Exception:
+        pass
+    await upload_text(env, "/tmp/work/_bootstrap.py", bootstrap)
+
+    probe_error: str | None = None
     raw: dict[str, Any] = {}
+    try:
+        res = await env.exec(
+            "python3 /tmp/work/_bootstrap.py && python3 /tmp/work/probe.py",
+            timeout_sec=timeout_sec,
+        )
+    except Exception as exc:
+        probe_error = f"PROBE_EXEC_EXCEPTION: {type(exc).__name__}: {exc}"
+        return EnvManifest(
+            requires_output_files=instruction_requires_output_files(instruction),
+            readiness={"ok": False, "error": probe_error},
+            probe_error=probe_error,
+        )
+
+    if res.return_code != 0:
+        err_tail = ((res.stderr or "") or (res.stdout or ""))[-400:].strip()
+        probe_error = f"PROBE_NONZERO_EXIT: rc={res.return_code} detail={err_tail}"
+
     if res.stdout:
-        for line in reversed(res.stdout.strip().splitlines()):
-            line = line.strip()
-            if line.startswith("{") and line.endswith("}"):
-                try:
-                    raw = json.loads(line)
-                    break
-                except json.JSONDecodeError:
-                    continue
-    manifest = EnvManifest(
+        raw = extract_last_json_object(res.stdout) or {}
+
+    if not raw and probe_error is None:
+        probe_error = f"PROBE_INVALID_JSON: rc={res.return_code} stdout_tail={(res.stdout or '')[-300:]!r}"
+
+    readiness = dict(raw.get("readiness") or {})
+    if probe_error and not readiness:
+        readiness = {"ok": False, "error": probe_error}
+
+    return EnvManifest(
         topology=str(raw.get("topology", "CLI_DATA")),
         gui_http=bool(raw.get("gui_http", False)),
         gui_x11=bool(raw.get("gui_x11", False)),
         has_session_cookie=bool(raw.get("has_session_cookie", False)),
         hosts=list(raw.get("hosts", [])),
+        host_ips=dict(raw.get("host_ips") or {}),
+        instruction_urls=list(raw.get("instruction_urls", [])),
+        readiness=readiness,
+        input_dirs=list(raw.get("input_dirs", [])),
         input_files=list(raw.get("input_files", [])),
         input_hash_count=int(raw.get("input_hash_count", 0)),
+        scanned_pdfs=list(raw.get("scanned_pdfs", [])),
+        pdf_extract_capped=bool(raw.get("pdf_extract_capped", False)),
+        pdf_extract_skipped=int(raw.get("pdf_extract_skipped", 0)),
+        requires_output_files=instruction_requires_output_files(instruction),
         existing_outputs=list(raw.get("existing_outputs", [])),
         policy_docs=list(raw.get("policy_docs", [])),
         xlsx_docs=list(raw.get("xlsx_docs", [])),
+        portal_map=list(raw.get("portal_map", []) or []),
         capabilities=dict(raw.get("capabilities", {})),
+        probe_error=probe_error,
+        probe_elapsed_sec=float(raw.get("probe_elapsed_sec", 0.0) or 0.0),
         raw=raw,
     )
-    skills = select_skills(manifest, instruction, max_skills=2)
-    return manifest, skills

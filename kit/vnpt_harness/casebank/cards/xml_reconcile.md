@@ -1,0 +1,7 @@
+# Modality: E-Invoice XML & Multi-Source Reconciliation
+
+- **Structured XML extraction**: Parse `.xml` files using `python3 /tmp/work/extract.py xml-dump <path>` (pure stdlib) — natively handles Vietnamese e-invoice `<HDon><DLHDon>...</DLHDon></HDon>` schemas (seller/buyer tax code `MST`, name, serial/number/date, currency, line items, VAT rate/amount, grand total) as well as generic XML trees.
+- **3-way / multi-source reconciliation**: Normalize every source (POs, XML/PDF invoices, delivery/warehouse receipts, bank/payment ledgers) onto canonical keys (normalized invoice serial+number, tax code, vendor code, PO ID, item code, ISO date) in Python before matching.
+- **Tolerance & discrepancy checks**: Check quantity, unit price, VAT rate, rounding tolerance, currency conversion, partial deliveries, credit notes, and cancelled/replacement invoices. Emit exact discrepancy codes and deltas with full source references.
+- **Duplicate invoice protection**: Build an explicit uniqueness check on `(seller_tax_code, invoice_serial, invoice_number)` (and SHA-256 hash for identical files) before counting totals or approving payments so duplicate submissions are flagged and never double-counted.
+- **Verify conservation**: Assert in Python that `matched + unmatched + duplicate + cancelled == total_input_records` and reconcile grand totals across every source before writing deliverables or triggering commits.

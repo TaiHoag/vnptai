@@ -1,10 +1,12 @@
-"""3-zone context builder, delta state, recoverable bookmarks, and livelock monitor."""
+"""3-zone context builder, delta state, recoverable bookmarks, overflow breaker, and livelock monitor."""
 
 from __future__ import annotations
 
 import copy
 import hashlib
 import json
+import posixpath
+import re
 from collections import deque
 from dataclasses import dataclass
 from typing import Any
@@ -12,12 +14,131 @@ from typing import Any
 from harbor.environments.base import BaseEnvironment
 
 from .container_io import upload_text
+from .tools import measure_messages
 
-MAX_INLINE_OBS_CHARS = 4_500
+MAX_INLINE_OBS_CHARS = 4_000
+MAX_BOOKMARK_RETURN_CHARS = 7_000
+MAX_HISTORY_TOOL_CHARS = 12_000
+MAX_COMPACT_DIGEST_CHARS = 3_000
+MAX_ZONE2_STATE_CHARS = 4_000
 BOOKMARK_HEAD_CHARS = 1_800
 BOOKMARK_TAIL_CHARS = 1_200
+AGED_OBS_THRESHOLD_CHARS = 2_400
+AGED_OBS_HEAD_CHARS = 900
+AGED_OBS_TAIL_CHARS = 400
+AGED_OBS_KEEP_HEAD = AGED_OBS_HEAD_CHARS
+AGED_OBS_KEEP_TAIL = AGED_OBS_TAIL_CHARS
+WRITE_FILE_COLLAPSE_CHARS = 1_200
+RUN_SHELL_COLLAPSE_CHARS = 3_000
+RECENT_FULL_OBS_TURNS = 8
+RECENT_FULL_WF_TURNS = 6
 STATE_PATH = "/tmp/work/state.json"
 BOOKMARKS_DIR = "/tmp/work/bookmarks"
+_CMD_PATH_RE = re.compile(r"/(?:app|tmp)/[^\s'\"|;&)]+")
+_BOOKMARK_REF_RE = re.compile(r"bookmark '(obs_\d+)'")
+_MICRO_READ_CMD_RE = re.compile(
+    r"^\s*(?:cat|head|tail|sed\s+-n)\s+\S+(?:\s*\|\s*(?:head|tail|grep|wc|cut|sed)\b[^;\n]*)?\s*$"
+)
+_SINGLE_CURL_RE = re.compile(r"\bcurl\b", re.I)
+_SINGLE_HTML_FETCH_RE = re.compile(r"\bextract\.py\s+html-fetch\b")
+_URL_RE = re.compile(r"https?://\S+")
+_LOOP_HINT_RE = re.compile(r"\b(?:for|while|xargs|fetch-pages)\b")
+
+
+def estimate_prompt_tokens(
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None = None,
+    max_tokens: int = 2048,
+) -> int:
+    """Vietnamese-aware prompt token estimator (chars/2.7 + 2000*n_images + tool_chars/3.5 + max_tokens)."""
+    chars, n_images = measure_messages(messages)
+    tool_chars = len(json.dumps(tools, ensure_ascii=False)) if tools else 0
+    return int(round((chars / 2.7) + (2000 * n_images) + (tool_chars / 3.5) + max(0, int(max_tokens))))
+
+
+def _is_micro_shell_call(tool_name: str, args: dict[str, Any]) -> bool:
+    """Detect single-URL curl/html-fetch or micro-cat shell calls that should be batched."""
+    if tool_name != "run_shell":
+        return False
+    cmd = str(args.get("command") or "").strip()
+    if not cmd or len(cmd) > 350 or cmd.count("\n") >= 2 or _LOOP_HINT_RE.search(cmd):
+        return False
+    if _MICRO_READ_CMD_RE.match(cmd):
+        return True
+    if (_SINGLE_CURL_RE.search(cmd) or _SINGLE_HTML_FETCH_RE.search(cmd)) and len(_URL_RE.findall(cmd)) == 1:
+        return True
+    return False
+
+
+def _extract_cmd_paths(cmd: str) -> set[str]:
+    return {posixpath.normpath(m.group(0).rstrip(".,:;)")) for m in _CMD_PATH_RE.finditer(cmd or "")}
+
+
+def _collapse_write_file_args(
+    tool_calls: list[dict[str, Any]],
+    *,
+    turn_idx: int,
+    latest_wf_turn_by_path: dict[str, int],
+    full_cutoff_turn: int,
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for tc in tool_calls:
+        fn = tc.get("function") if isinstance(tc, dict) else None
+        if isinstance(fn, dict) and fn.get("name") == "write_file":
+            raw_args = fn.get("arguments")
+            try:
+                parsed = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args or {})
+            except (TypeError, ValueError):
+                parsed = None
+            if isinstance(parsed, dict):
+                path = str(parsed.get("path", "")).strip()
+                content = parsed.get("content")
+                if isinstance(content, str) and len(content) > WRITE_FILE_COLLAPSE_CHARS:
+                    superseded = turn_idx < latest_wf_turn_by_path.get(path, turn_idx)
+                    aged = turn_idx < full_cutoff_turn
+                    if superseded or aged:
+                        nbytes = len(content.encode("utf-8"))
+                        reason = "superseded" if superseded else "aged"
+                        parsed["content"] = (
+                            f"[collapsed {reason} write_file to {path} ({nbytes} bytes); "
+                            "file is on disk — read or patch_file if needed]"
+                        )
+                        tc = {**tc, "function": {**fn, "arguments": json.dumps(parsed, ensure_ascii=False)}}
+        elif isinstance(fn, dict) and fn.get("name") == "run_shell" and turn_idx < full_cutoff_turn:
+            raw_args = fn.get("arguments")
+            try:
+                parsed = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args or {})
+            except (TypeError, ValueError):
+                parsed = None
+            if isinstance(parsed, dict):
+                cmd = parsed.get("command")
+                if isinstance(cmd, str) and len(cmd) > RUN_SHELL_COLLAPSE_CHARS:
+                    first_line = " ".join((cmd.splitlines()[0] if cmd.splitlines() else "").split())[:140]
+                    parsed["command"] = f"[collapsed aged run_shell ({len(cmd)} chars): {first_line} ...]"
+                    tc = {**tc, "function": {**fn, "arguments": json.dumps(parsed, ensure_ascii=False)}}
+        out.append(tc)
+    return out
+
+
+def _age_decay_tool_content(text: str) -> str:
+    if (
+        len(text) <= AGED_OBS_THRESHOLD_CHARS
+        or text.startswith("[READ CACHE HIT")
+        or text.startswith("[DEDUP CACHE HIT")
+        or text.startswith("[AGED OUTPUT")
+    ):
+        return text
+    bm_match = _BOOKMARK_REF_RE.search(text)
+    bm_note = f", bookmark '{bm_match.group(1)}'" if bm_match else ""
+    return (
+        f"{text[:AGED_OBS_HEAD_CHARS]}"
+        f"\n...[AGED OUTPUT: {len(text)} chars collapsed{bm_note}; use load_bookmark or file on disk]...\n"
+        f"{text[-AGED_OBS_TAIL_CHARS:]}"
+    )
+
+
+def _sha256_hex(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
 
 
 def _sha12(text: str) -> str:
@@ -49,8 +170,58 @@ def _evict_images_from_content(content: Any) -> Any:
     return cleaned
 
 
+def _has_image_part(content: Any) -> bool:
+    return isinstance(content, list) and any(
+        isinstance(part, dict) and part.get("type") == "image_url" for part in content
+    )
+
+
+def _compact_turn_summary(turn_idx: int, group: list[dict[str, Any]]) -> str:
+    parts: list[str] = []
+    tool_outputs: dict[str, str] = {}
+    for msg in group:
+        if msg.get("role") == "tool" and msg.get("tool_call_id"):
+            raw = msg.get("content")
+            if isinstance(raw, list):
+                txt = " ".join(str(p.get("text", "")) for p in raw if isinstance(p, dict) and p.get("type") == "text")
+            else:
+                txt = str(raw or "")
+            tool_outputs[str(msg["tool_call_id"])] = txt
+
+    for msg in group:
+        role = msg.get("role")
+        if role == "assistant" and msg.get("tool_calls"):
+            for tc in msg["tool_calls"]:
+                fn = (tc.get("function") or {}) if isinstance(tc, dict) else {}
+                name = str(fn.get("name") or "tool")
+                raw_args = str(fn.get("arguments") or "")
+                short_args = " ".join(raw_args.split())[:100]
+                cid = str(tc.get("id") or "")
+                out = tool_outputs.get(cid, "")
+                bm_hint = ""
+                if "bookmark '" in out:
+                    idx = out.find("bookmark '")
+                    bm_hint = out[idx : idx + 20]
+                lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+                head = " | ".join(lines[:2])[:140]
+                if bm_hint and bm_hint not in head:
+                    head = f"{head} [{bm_hint}]"
+                parts.append(f"[T{turn_idx}] {name}({short_args}) -> {head}")
+        elif role == "assistant" and not msg.get("tool_calls"):
+            txt = " ".join(str(msg.get("content") or "").split())[:120]
+            if txt:
+                parts.append(f"[T{turn_idx}] assistant: {txt}")
+        elif role == "user":
+            raw = msg.get("content")
+            if isinstance(raw, list):
+                txt = " ".join(str(p.get("text", "")) for p in raw if isinstance(p, dict) and p.get("type") == "text")
+                txt = " ".join(txt.split())[:100]
+                if txt:
+                    parts.append(f"[T{turn_idx}] frame/user: {txt}")
+    return "\n".join(parts)
+
+
 def _group_turns(messages: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
-    """Group messages into valid OpenAI turns so assistant tool_calls stay paired with tool replies."""
     turns: list[list[dict[str, Any]]] = []
     i = 0
     n = len(messages)
@@ -66,6 +237,97 @@ def _group_turns(messages: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     return turns
 
 
+def _serialize_bounded_state(state: dict[str, Any], max_chars: int = MAX_ZONE2_STATE_CHARS) -> str:
+    """Serialize Zone 2 state with sort_keys=True, deterministically capped <= max_chars."""
+    payload = json.dumps(state, ensure_ascii=False, sort_keys=True)
+    if len(payload) <= max_chars:
+        return payload
+
+    slim = copy.deepcopy(state)
+    # Step 1: Summarize bookmarks to counts + last 5 IDs.
+    bms = slim.get("bookmarks")
+    if isinstance(bms, dict) and len(bms) > 5:
+        keep_keys = sorted(bms)[-5:]
+        slim["bookmarks"] = {
+            "_total": len(bms),
+            "_recent": {k: bms[k].get("label", "") if isinstance(bms[k], dict) else bms[k] for k in keep_keys},
+        }
+        payload = json.dumps(slim, ensure_ascii=False, sort_keys=True)
+        if len(payload) <= max_chars:
+            return payload
+
+    # Step 2: Keep tail of commits and confirmed_rules/ruled_out.
+    for list_key, keep_n in (("commits", 15), ("confirmed_rules", 12), ("ruled_out", 8)):
+        lst = slim.get(list_key)
+        if isinstance(lst, list) and len(lst) > keep_n:
+            slim[list_key] = lst[-keep_n:]
+            payload = json.dumps(slim, ensure_ascii=False, sort_keys=True)
+            if len(payload) <= max_chars:
+                return payload
+
+    # Step 3: Trim extracted_files / items_status entries if still oversized.
+    for dict_key in ("extracted_files", "items_status"):
+        d = slim.get(dict_key)
+        if isinstance(d, dict) and len(d) > 20:
+            keys = sorted(d)
+            slim[dict_key] = {"_total": len(d), **{k: d[k] for k in keys[-20:]}}
+            payload = json.dumps(slim, ensure_ascii=False, sort_keys=True)
+            if len(payload) <= max_chars:
+                return payload
+
+    # Final hard cap preserving valid JSON.
+    wrapped = json.dumps({"_truncated": True, "_preview": payload[: max_chars - 64]}, ensure_ascii=False, sort_keys=True)
+    return wrapped[:max_chars]
+
+
+def truncate_newest_turn(raw_history: list[dict[str, Any]], max_chars: int = 4_000) -> bool:
+    """Shorten oversized content inside the newest turn for ContextOverflowError recovery."""
+    if not raw_history:
+        return False
+    turns = _group_turns(raw_history)
+    if not turns:
+        return False
+    newest = turns[-1]
+    cap = max(200, int(max_chars))
+    changed = False
+
+    def _trim(text: str) -> str:
+        half = max(60, cap // 2 - 40)
+        bm_match = _BOOKMARK_REF_RE.search(text)
+        bm_note = f", bookmark '{bm_match.group(1)}'" if bm_match else ""
+        return f"{text[:half]}\n...[OVERFLOW TRUNCATED {len(text)} -> {cap} chars{bm_note}]...\n{text[-half:]}"
+
+    for msg in newest:
+        content = msg.get("content")
+        if isinstance(content, str) and len(content) > cap:
+            msg["content"] = _trim(content)
+            changed = True
+        elif isinstance(content, list):
+            new_parts: list[Any] = []
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "image_url":
+                    new_parts.append({"type": "text", "text": "[Image evicted due to context overflow.]"})
+                    changed = True
+                elif isinstance(part, dict) and part.get("type") == "text":
+                    t = str(part.get("text", ""))
+                    if len(t) > cap:
+                        new_parts.append({**part, "text": _trim(t)})
+                        changed = True
+                    else:
+                        new_parts.append(part)
+                else:
+                    new_parts.append(part)
+            if changed:
+                msg["content"] = new_parts
+        if isinstance(msg.get("tool_calls"), list):
+            for tc in msg["tool_calls"]:
+                fn = tc.get("function") if isinstance(tc, dict) else None
+                if isinstance(fn, dict) and isinstance(fn.get("arguments"), str) and len(fn["arguments"]) > cap:
+                    fn["arguments"] = _trim(fn["arguments"])
+                    changed = True
+    return changed
+
+
 @dataclass
 class _CallRecord:
     tool_name: str
@@ -74,13 +336,16 @@ class _CallRecord:
     novelty: float
     screen_hash: str | None
     is_mutation: bool
+    is_cache_hit: bool = False
+    is_micro_shell: bool = False
 
 
 class MemoryAndLivelockPlane:
     """Manages Delta State, recoverable disk bookmarks, 3-zone prompts, and loop detection."""
 
-    def __init__(self, *, window_turns: int = 8) -> None:
+    def __init__(self, *, window_turns: int = 10, is_gui: bool = False) -> None:
         self.window_turns = window_turns
+        self.is_gui = is_gui
         self.state: dict[str, Any] = {
             "confirmed_rules": [],
             "ruled_out": [],
@@ -95,9 +360,139 @@ class MemoryAndLivelockPlane:
         self._seen_lines: set[str] = set()
         self._state_version = 0
         self._last_state_version_on_read: dict[tuple[str, str], int] = {}
+        self._compacted_up_to_turn: int = 0
+        self._compacted_digest: str = ""
+        self._force_compact: bool = False
+        self._read_cache: dict[tuple[str, str], tuple[int, str, str, frozenset[str]]] = {}
+        self._obs_hash_index: dict[str, tuple[int, int, str]] = {}
+        self._vision_cache: dict[tuple[str, int, str, bool, str], str] = {}
+        self._latest_turn: int = 0
+        self.cache_hits: int = 0
+        self.dedup_hits: int = 0
+
+    def lookup_read_cache(
+        self,
+        tool_name: str,
+        norm_key: str,
+        current_turn: int | None = None,
+    ) -> tuple[int, str, str] | None:
+        hit = self._read_cache.get((tool_name, norm_key))
+        if hit is not None:
+            prev_turn = hit[0]
+            ref_turn = current_turn if current_turn is not None else self._latest_turn
+            if prev_turn < self._compacted_up_to_turn:
+                return None
+            if ref_turn > 0 and (ref_turn - prev_turn) >= RECENT_FULL_OBS_TURNS:
+                return None
+            self.cache_hits += 1
+            return hit[0], hit[1], hit[2]
+        return None
+
+    def store_read_cache(
+        self,
+        tool_name: str,
+        norm_key: str,
+        step_id: int,
+        output_text: str,
+        bookmark_id: str = "",
+        paths: set[str] | frozenset[str] | None = None,
+    ) -> None:
+        self._latest_turn = max(self._latest_turn, int(step_id))
+        ref_paths = frozenset(paths) if paths is not None else frozenset(_extract_cmd_paths(norm_key))
+        self._read_cache[(tool_name, norm_key)] = (step_id, output_text, bookmark_id, ref_paths)
+        if len(self._read_cache) > 128:
+            oldest = next(iter(self._read_cache))
+            self._read_cache.pop(oldest, None)
+
+    def invalidate_read_cache(
+        self,
+        target_path: str | None = None,
+        input_dirs: list[str] | None = None,
+    ) -> None:
+        """Invalidate read-cache entries overlapping `target_path`, preserving immutable `input_dirs`."""
+        if not self._read_cache:
+            return
+        immutable_prefixes = tuple(
+            posixpath.normpath(d) for d in (input_dirs or ["/app/files"]) if d
+        )
+
+        def _is_immutable_set(paths: frozenset[str]) -> bool:
+            if not paths or not immutable_prefixes:
+                return False
+            return all(
+                any(p == pref or p.startswith(pref + "/") for pref in immutable_prefixes)
+                for p in paths
+            )
+
+        if target_path:
+            norm_w = posixpath.normpath(target_path.strip())
+            parent_w = posixpath.dirname(norm_w)
+            to_drop = []
+            for key, (_, _, _, paths) in self._read_cache.items():
+                if not paths:
+                    to_drop.append(key)
+                    continue
+                if _is_immutable_set(paths):
+                    continue
+                if any(
+                    p == norm_w
+                    or p.startswith(norm_w + "/")
+                    or norm_w.startswith(p + "/")
+                    or (parent_w not in ("/", "/tmp", "/app") and (p == parent_w or p.startswith(parent_w + "/")))
+                    for p in paths
+                ):
+                    to_drop.append(key)
+            for key in to_drop:
+                self._read_cache.pop(key, None)
+        else:
+            self._read_cache = {
+                k: v for k, v in self._read_cache.items() if _is_immutable_set(v[3])
+            }
+
+    def check_active_dedup(
+        self,
+        text: str,
+        current_turn: int | None = None,
+        bookmark_id: str = "",
+    ) -> str | None:
+        if current_turn is None:
+            cur_turn = self._latest_turn
+        else:
+            cur_turn = int(current_turn)
+            self._latest_turn = max(self._latest_turn, cur_turn)
+        if len(text) < 1_200:
+            return None
+        digest = _sha256_hex(text)
+        prev = self._obs_hash_index.get(digest)
+        if prev is not None:
+            prev_turn, prev_len, prev_bm = prev
+            still_in_window = prev_turn >= self._compacted_up_to_turn
+            still_unaged = (cur_turn - prev_turn) < RECENT_FULL_OBS_TURNS
+            if still_in_window and still_unaged:
+                self.dedup_hits += 1
+                bm_note = f", bookmark '{prev_bm}'" if prev_bm else ""
+                return (
+                    f"[DEDUP CACHE HIT: identical {prev_len} chars already shown at turn T{prev_turn}"
+                    f"{bm_note}. Reuse earlier output.]"
+                )
+        self._obs_hash_index[digest] = (cur_turn, len(text), bookmark_id)
+        return None
+
+    def register_obs_bookmark(self, text: str, current_turn: int, bookmark_id: str) -> None:
+        self._latest_turn = max(self._latest_turn, int(current_turn))
+        if len(text) >= 1_200 and bookmark_id:
+            self._obs_hash_index[_sha256_hex(text)] = (current_turn, len(text), bookmark_id)
+
+    def lookup_vision_cache(self, key: tuple[str, int, str, bool, str]) -> str | None:
+        hit = self._vision_cache.get(key)
+        if hit is not None:
+            self.cache_hits += 1
+        return hit
+
+    def store_vision_cache(self, key: tuple[str, int, str, bool, str], value: str) -> None:
+        self._vision_cache[key] = value
 
     def apply_delta(self, delta: dict[str, Any]) -> str:
-        """Apply structured delta updates to state without lossy full-text rewrites."""
         changed = False
         for key in ("confirmed_rules", "ruled_out"):
             items = delta.get(key)
@@ -122,18 +517,21 @@ class MemoryAndLivelockPlane:
                 changed = True
         if changed:
             self._state_version += 1
-        return json.dumps(self.state, ensure_ascii=False, indent=2)
+        return json.dumps(self.state, ensure_ascii=False, indent=2, sort_keys=True)
 
     def record_commit(self, item_id: str, detail: dict[str, Any]) -> None:
         self.state["commits"].append({"item_id": item_id, **detail})
         self.state["items_status"][item_id] = "COMMITTED"
         self._state_version += 1
 
-    def is_committed(self, item_id: str) -> bool:
-        return self.state["items_status"].get(item_id) == "COMMITTED"
+    def _has_state_content(self) -> bool:
+        return any(bool(v) for v in self.state.values())
 
     async def sync_state_to_container(self, env: BaseEnvironment) -> None:
-        payload = json.dumps(self.state, ensure_ascii=False, indent=2)
+        """Only sync state.json when is_gui=True or state has non-empty content."""
+        if not self.is_gui and not self._has_state_content():
+            return
+        payload = json.dumps(self.state, ensure_ascii=False, indent=2, sort_keys=True)
         await upload_text(env, STATE_PATH, payload)
 
     async def store_observation(
@@ -142,7 +540,6 @@ class MemoryAndLivelockPlane:
         text: str,
         label: str = "obs",
     ) -> str:
-        """Keep short observations inline; offload long outputs verbatim via upload_file + host cache."""
         if len(text) <= MAX_INLINE_OBS_CHARS:
             return text
 
@@ -153,7 +550,6 @@ class MemoryAndLivelockPlane:
         try:
             await upload_text(env, path, text)
         except Exception:
-            # Host copy in self._bookmark_store keeps load_bookmark working even if container upload fails.
             pass
         line_count = text.count("\n") + 1
         self.state["bookmarks"][bm_id] = {
@@ -185,12 +581,19 @@ class MemoryAndLivelockPlane:
             return f"ERROR: Unknown bookmark_id '{bookmark_id}'. Available: {sorted(self.state['bookmarks'])}"
         s = max(1, int(start_line))
         e = max(s, min(s + 300, int(end_line)))
+        path = meta["path"]
+
+        def _cap_bookmark(text: str) -> str:
+            if len(text) <= MAX_BOOKMARK_RETURN_CHARS:
+                return text
+            suffix = f"\n...[TRUNCATED AT {MAX_BOOKMARK_RETURN_CHARS} CHARS: bookmark '{bookmark_id}', path={path}]..."
+            return text[: max(0, MAX_BOOKMARK_RETURN_CHARS - len(suffix))] + suffix
+
         cached = self._bookmark_store.get(bookmark_id)
         if cached is not None:
             lines = cached.splitlines()
             chunk = [f"{i}: {ln}" for i, ln in enumerate(lines[s - 1 : e], start=s)]
-            return "\n".join(chunk) + f"\n--- total_lines={len(lines)} ---"
-        path = meta["path"]
+            return _cap_bookmark("\n".join(chunk) + f"\n--- total_lines={len(lines)} ---")
         cmd = (
             f"python3 -c \"from pathlib import Path; "
             f"lines = Path('{path}').read_text(encoding='utf-8', errors='replace').splitlines(); "
@@ -198,10 +601,12 @@ class MemoryAndLivelockPlane:
             f"print('\\n'.join(chunk)); print(f'--- total_lines={{len(lines)}} ---')\""
         )
         res = await env.exec(cmd, timeout_sec=15)
-        return (res.stdout or "") + (f"\nSTDERR: {res.stderr}" if res.stderr else "")
+        raw_out = (res.stdout or "") + (f"\nSTDERR: {res.stderr}" if res.stderr else "")
+        return _cap_bookmark(raw_out)
 
     def shrink_window(self) -> int:
         self.window_turns = max(4, self.window_turns - 2)
+        self._force_compact = True
         return self.window_turns
 
     def build_messages(
@@ -212,36 +617,104 @@ class MemoryAndLivelockPlane:
         raw_history: list[dict[str, Any]],
         extra_notice: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Assemble 3-zone messages: Zone 1 (Pinned), Zone 2 (Delta State), Zone 3 (Sliding Window)."""
-        # Zone 1: Exactly one system message at index 0 (never contains images).
+        """Assemble prefix-stable 3-zone messages: Zone 1 -> Zone 3 (compacted) -> Zone 2 (bounded <=4K)."""
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": pinned_task_block},
         ]
 
-        # Zone 2: Structured Delta State summary (compact JSON).
-        state_payload = json.dumps(self.state, ensure_ascii=False)
-        zone2 = f"### CURRENT DELTA STATE (authoritative, /tmp/work/state.json)\n```json\n{state_payload}\n```"
-        if extra_notice:
-            zone2 += f"\n\n### CONTROL NOTICE\n{extra_notice}"
-        messages.append({"role": "user", "content": zone2})
-
-        # Zone 3: Active sliding window grouped by valid tool_call turns.
         turns = _group_turns(raw_history)
-        active_turns = turns[-self.window_turns :] if len(turns) > self.window_turns else turns
-        # Never start Zone 3 with an orphan tool message.
+        if len(turns) < self._compacted_up_to_turn:
+            self._compacted_up_to_turn = 0
+            self._compacted_digest = ""
+
+        should_compact = (len(turns) - self._compacted_up_to_turn) > self.window_turns or self._force_compact
+        if should_compact:
+            if self._force_compact:
+                target_keep = self.window_turns
+                self._force_compact = False
+            else:
+                target_keep = (self.window_turns - 3) if self.window_turns > 6 else self.window_turns
+            new_cut = max(self._compacted_up_to_turn, len(turns) - target_keep)
+            if new_cut > self._compacted_up_to_turn:
+                newly_evicted = turns[self._compacted_up_to_turn : new_cut]
+                new_lines = [
+                    ln
+                    for i, g in enumerate(newly_evicted, start=self._compacted_up_to_turn + 1)
+                    if (ln := _compact_turn_summary(i, g))
+                ]
+                if new_lines:
+                    combined = (self._compacted_digest + "\n" if self._compacted_digest else "") + "\n".join(new_lines)
+                    if len(combined) > MAX_COMPACT_DIGEST_CHARS:
+                        combined = "...[older turns omitted]...\n" + combined[-MAX_COMPACT_DIGEST_CHARS:]
+                    self._compacted_digest = combined
+                self._compacted_up_to_turn = new_cut
+
+        active_turns = turns[self._compacted_up_to_turn :]
         while active_turns and active_turns[0][0].get("role") == "tool":
             active_turns = active_turns[1:]
 
-        last_idx = len(active_turns) - 1
+        latest_img_turn = -1
+        latest_wf_turn_by_path: dict[str, int] = {}
+        for idx, group in enumerate(active_turns):
+            if any(_has_image_part(m.get("content")) for m in group):
+                latest_img_turn = idx
+            for m in group:
+                if m.get("role") == "assistant" and isinstance(m.get("tool_calls"), list):
+                    for tc in m["tool_calls"]:
+                        fn = tc.get("function") if isinstance(tc, dict) else None
+                        if isinstance(fn, dict) and fn.get("name") == "write_file":
+                            raw_args = fn.get("arguments")
+                            try:
+                                parsed = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args or {})
+                            except (TypeError, ValueError):
+                                parsed = None
+                            if isinstance(parsed, dict) and parsed.get("path"):
+                                latest_wf_turn_by_path[str(parsed["path"]).strip()] = idx
+
+        full_obs_cutoff = len(active_turns) - RECENT_FULL_OBS_TURNS
+        full_wf_cutoff = len(active_turns) - RECENT_FULL_WF_TURNS
+
         for idx, group in enumerate(active_turns):
             for msg in group:
                 cloned = copy.deepcopy(msg)
-                # Evict base64 images from any turn older than the most recent turn.
-                if idx < last_idx and isinstance(cloned.get("content"), list):
+                if cloned.get("role") == "assistant":
+                    cloned.pop("reasoning_content", None)
+                if cloned.get("role") == "assistant" and isinstance(cloned.get("tool_calls"), list):
+                    cloned["tool_calls"] = _collapse_write_file_args(
+                        cloned["tool_calls"],
+                        turn_idx=idx,
+                        latest_wf_turn_by_path=latest_wf_turn_by_path,
+                        full_cutoff_turn=full_wf_cutoff,
+                    )
+                if idx < latest_img_turn and isinstance(cloned.get("content"), list):
                     cloned["content"] = _evict_images_from_content(cloned["content"])
+                if cloned.get("role") == "tool" and isinstance(cloned.get("content"), str):
+                    if idx < full_obs_cutoff:
+                        cloned["content"] = _age_decay_tool_content(cloned["content"])
+                    elif len(cloned["content"]) > MAX_HISTORY_TOOL_CHARS:
+                        orig_len = len(cloned["content"])
+                        cloned["content"] = (
+                            cloned["content"][:MAX_HISTORY_TOOL_CHARS]
+                            + f"\n...[TRUNCATED IN HISTORY: {orig_len} chars -> {MAX_HISTORY_TOOL_CHARS} chars]..."
+                        )
                 messages.append(cloned)
 
+        # Zone 2: Bounded mutable state (sort_keys=True, <= 4,000 chars) + digest + notice.
+        compact_state = {k: v for k, v in self.state.items() if v}
+        zone2_parts: list[str] = []
+        if self.is_gui or compact_state:
+            target_state = self.state if self.is_gui else compact_state
+            state_payload = _serialize_bounded_state(target_state, MAX_ZONE2_STATE_CHARS)
+            zone2_parts.append(
+                f"### CURRENT DELTA STATE (authoritative, {STATE_PATH})\n```json\n{state_payload}\n```"
+            )
+        if self._compacted_digest:
+            zone2_parts.append(f"### COMPACTED EARLIER TURNS\n{self._compacted_digest}")
+        if extra_notice:
+            zone2_parts.append(f"### CONTROL NOTICE\n{extra_notice}")
+        zone2 = "\n\n".join(zone2_parts) if zone2_parts else "### STATE\n{}"
+        messages.append({"role": "user", "content": zone2})
         return messages
 
     def record_and_check(
@@ -253,7 +726,6 @@ class MemoryAndLivelockPlane:
         screen_hash: str | None = None,
         is_mutation: bool = False,
     ) -> str | None:
-        """Detect read/compaction livelocks and zero-novelty action loops."""
         args_hash = _sha12(json.dumps(args, sort_keys=True, ensure_ascii=False))
         out_hash = _sha12(output_text)
         novelty = _novelty_ratio(output_text, self._seen_lines)
@@ -268,21 +740,23 @@ class MemoryAndLivelockPlane:
         alert: str | None = None
         key = (tool_name, args_hash)
 
-        # Trigger 1: Repeated identical non-mutating read without intervening state update.
         if not is_mutation:
-            same_recent = [
-                r
-                for r in self._history
-                if r.tool_name == tool_name and r.args_hash == args_hash
-            ]
+            same_recent = [r for r in self._history if r.tool_name == tool_name and r.args_hash == args_hash]
             last_ver = self._last_state_version_on_read.get(key)
             if len(same_recent) >= 1 and last_ver == self._state_version:
+                next_hint = (
+                    "Extract the needed facts into update_state or move to the next step instead of re-reading."
+                    if self.is_gui
+                    else "Save extracted facts to /tmp/work/extracted/ or call compile_policy_solver instead of re-reading."
+                )
                 alert = (
                     f"LIVELOCK ALERT: '{tool_name}' was repeated with identical arguments "
-                    f"with no intervening state update. Extract the needed facts into update_state "
-                    f"or move to the next step instead of re-reading."
+                    f"with no intervening state update. {next_hint}"
                 )
             self._last_state_version_on_read[key] = self._state_version
+
+        is_cache_hit = output_text.lstrip().startswith(("[READ CACHE HIT", "[DEDUP CACHE HIT"))
+        is_micro_shell = _is_micro_shell_call(tool_name, args)
 
         record = _CallRecord(
             tool_name=tool_name,
@@ -291,29 +765,58 @@ class MemoryAndLivelockPlane:
             novelty=novelty,
             screen_hash=screen_hash,
             is_mutation=is_mutation,
+            is_cache_hit=is_cache_hit,
+            is_micro_shell=is_micro_shell,
         )
         self._history.append(record)
 
-        # Trigger 2: 3 consecutive near-zero-novelty outputs or repeated (screen_hash, action).
+        if alert is None and is_mutation and len(self._history) >= 2:
+            prev_rec, cur_rec = self._history[-2], self._history[-1]
+            if (
+                prev_rec.is_mutation
+                and cur_rec.is_mutation
+                and prev_rec.tool_name == cur_rec.tool_name
+                and prev_rec.args_hash == cur_rec.args_hash
+                and prev_rec.out_hash == cur_rec.out_hash
+            ):
+                alert = (
+                    f"LIVELOCK ALERT: Mutating call '{tool_name}' repeated identically "
+                    "2+ consecutive times with identical output. Stop repeating this command; "
+                    "verify state on disk or proceed to the next step / finish_task."
+                )
+
+        if alert is None:
+            last4 = list(self._history)[-4:]
+            if sum(1 for r in last4 if r.is_cache_hit) >= 2:
+                alert = (
+                    "LIVELOCK ALERT: >=2 [READ CACHE HIT]/[DEDUP CACHE HIT] returns in the last 4 turns. "
+                    "Stop re-reading cached data; reuse earlier output, inspect a new source, "
+                    "or proceed to compile_policy_solver / submit_action_plan."
+                )
+
         if alert is None and len(self._history) >= 3:
             last3 = list(self._history)[-3:]
-            if all(r.novelty < 0.05 for r in last3):
+            if all((not r.is_mutation) and r.novelty < 0.05 for r in last3):
                 alert = (
-                    "LIVELOCK ALERT: Last 3 tool calls produced <5% unseen output. "
+                    "LIVELOCK ALERT: Last 3 non-mutating tool calls produced <5% unseen output. "
                     "Change strategy, verify assumptions, or proceed to policy compilation / commit."
                 )
             elif (
                 screen_hash is not None
                 and all(
-                    r.screen_hash == screen_hash
-                    and r.tool_name == tool_name
-                    and r.args_hash == args_hash
+                    r.screen_hash == screen_hash and r.tool_name == tool_name and r.args_hash == args_hash
                     for r in last3[-2:]
                 )
             ):
                 alert = (
                     "GUI LOOP ALERT: Repeated identical action on unchanged screen hash. "
                     "Use gui_crop_zoom to verify coordinates or choose a different control."
+                )
+            elif all(r.is_micro_shell for r in last3):
+                alert = (
+                    "BATCHING NUDGE: Last 3 turns ran single-URL curl/fetch or micro-cat shell commands. "
+                    "Batch remaining fetches/reads into ONE Python loop script (using _http_client.py) "
+                    "or `python3 /tmp/work/extract.py fetch-pages --urls-json '[...]' --parse-html --out-dir /tmp/work/extracted/`."
                 )
 
         return alert

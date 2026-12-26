@@ -1,20 +1,29 @@
-"""Stage 4B: Unified GUI engine with decoupled current-frame grounding and inline Stage 5 intercept."""
+"""Stage 4B: Generalized GUI engine (portal, webmail, detail page, X11 viewer/form) with inline Stage 5 gate."""
 
 from __future__ import annotations
 
 import json
-import re
 import shlex
 from typing import Any
 
 from harbor.environments.base import BaseEnvironment
 
+from ..control_plane.budget import BudgetAndTimeGovernor
 from ..control_plane.dispatcher import ModelDispatcher
-from ..control_plane.governor import BudgetAndTimeGovernor
 from ..control_plane.memory import MemoryAndLivelockPlane
-from .gate import GateVerdict, PreCommitGate
+from ._json_utils import extract_first_json_object
+from .verifier_gate import GateVerdict, PreCommitGate
 
-_COMMIT_KEYWORDS = (
+_IRREVERSIBLE_VERBS = (
+    "approve",
+    "reject",
+    "submit",
+    "save",
+    "send",
+    "delete",
+    "confirm",
+    "cancel",
+    "commit",
     "duyệt",
     "duyet",
     "từ chối",
@@ -29,15 +38,33 @@ _COMMIT_KEYWORDS = (
     "xoa",
     "hủy",
     "huy",
-    "approve",
-    "reject",
-    "submit",
-    "save",
-    "send",
-    "delete",
-    "confirm",
-    "cancel",
 )
+
+_REVERSIBLE_HINTS = (
+    "dropdown",
+    "combobox",
+    "listbox",
+    "select",
+    "search",
+    "filter",
+    "tab",
+    "scroll",
+    "open ",
+    "mở ",
+    "tìm ",
+    "lọc ",
+    "cuộn",
+    "chọn dòng",
+    "chọn mục",
+    "ô chọn",
+    "ô nhập",
+    "xem chi tiết",
+    "next page",
+    "prev page",
+    "zoom",
+)
+
+_SUBMIT_KEYS = ("enter", "return", "space")
 
 
 def is_irreversible(
@@ -46,34 +73,45 @@ def is_irreversible(
     matched_label: str = "",
     ops: list[dict[str, Any]] | None = None,
     modal_active: bool = False,
+    box_kind: str = "",
+    box_color: str = "",
 ) -> bool:
-    """Classify whether a proposed GUI action could trigger an irreversible side effect."""
-    combined = f"{intent_text} {matched_label}".lower()
-    if any(kw in combined for kw in _COMMIT_KEYWORDS):
-        return True
+    """Classify whether a proposed GUI action may trigger an irreversible state mutation."""
+    label_low = (matched_label or "").strip().lower()
+    intent_low = (intent_text or "").strip().lower()
+
     if modal_active and ops:
         for op in ops:
-            kind = str(op.get("action") or op.get("type") or "").lower()
+            kind = str(op.get("action") or op.get("type") or op.get("op") or "").lower()
             key = str(op.get("key", "")).lower()
-            if kind == "key" and key in ("enter", "return", "space"):
+            keys = [str(k).lower() for k in (op.get("keys") or [])]
+            if kind == "key" and (key in _SUBMIT_KEYS or any(k in _SUBMIT_KEYS for k in keys)):
                 return True
+
+    if box_kind == "button" and any(v in f"{intent_low} {label_low}" for v in _IRREVERSIBLE_VERBS):
+        return True
+
+    if box_kind in ("control", "row"):
+        return False
+
+    if intent_low and any(h in intent_low for h in _REVERSIBLE_HINTS):
+        return False
+
+    if label_low and any(v in label_low for v in _IRREVERSIBLE_VERBS):
+        return True
+
+    if intent_low and any(v in intent_low for v in _IRREVERSIBLE_VERBS):
+        return True
+
     return False
 
 
 def _parse_json_obj(text: str) -> dict[str, Any]:
-    s = (text or "").strip()
-    m = re.search(r"\{.*\}", s, flags=re.S)
-    if m:
-        s = m.group(0)
-    try:
-        loaded = json.loads(s)
-        return loaded if isinstance(loaded, dict) else {}
-    except json.JSONDecodeError:
-        return {}
+    return extract_first_json_object(text) or {}
 
 
 class GUIEngine:
-    """Orchestrates unified gui.local + X11 interaction, decoupled grounding, and Stage 5 hooks."""
+    """Orchestrates unified GUI_HTTP / GUI_X11 actions with adaptive crop grounding and Stage 5 hooks."""
 
     def __init__(
         self,
@@ -89,22 +127,89 @@ class GUIEngine:
         self.gate = gate
         self.last_screen_hash: str | None = None
         self.last_annotated_b64: str | None = None
-        self.last_ocr_boxes: list[dict[str, Any]] = []
+        self.last_ui_boxes: list[dict[str, Any]] = []
+        self.last_size: tuple[int, int] = (1280, 720)
+        self.modal_active: bool = False
         self.visited_transitions: set[tuple[str, str]] = set()
+
+    def _update_cached_frame(self, data: dict[str, Any]) -> None:
+        if "screen_hash" in data:
+            self.last_screen_hash = data["screen_hash"]
+        if data.get("annotated_b64"):
+            self.last_annotated_b64 = data["annotated_b64"]
+        if "ui_boxes" in data:
+            self.last_ui_boxes = list(data.get("ui_boxes") or [])
+        w = int(data.get("width") or 0)
+        h = int(data.get("height") or 0)
+        if w > 0 and h > 0:
+            self.last_size = (w, h)
+        if "modal_active" in data:
+            self.modal_active = bool(data.get("modal_active"))
+
+    def resolve_box_id(self, box_id: int | None) -> dict[str, Any] | None:
+        if box_id is None:
+            return None
+        try:
+            bid = int(box_id)
+        except (TypeError, ValueError):
+            return None
+        for b in self.last_ui_boxes:
+            if isinstance(b, dict) and int(b.get("id", -1)) == bid:
+                return b
+        return None
 
     async def capture(self, env: BaseEnvironment) -> dict[str, Any]:
         res = await env.exec("python3 /tmp/work/gui_driver.py capture", timeout_sec=30)
         data = _parse_json_obj(res.stdout or "")
-        if "screen_hash" in data:
-            self.last_screen_hash = data["screen_hash"]
-            self.last_annotated_b64 = data.get("annotated_b64")
-            self.last_ocr_boxes = list(data.get("ocr_boxes") or [])
+        if not data:
+            return {
+                "error": (
+                    f"gui_driver capture failed: rc={res.return_code} "
+                    f"stderr={(res.stderr or '')[:300]} stdout={(res.stdout or '')[:300]}"
+                )
+            }
+        self._update_cached_frame(data)
         return data
 
-    async def crop_zoom(self, env: BaseEnvironment, box: str) -> dict[str, Any]:
+    async def crop_zoom(
+        self,
+        env: BaseEnvironment,
+        box: str,
+        mark_xy: tuple[int, int] | None = None,
+    ) -> dict[str, Any]:
         cmd = f"python3 /tmp/work/gui_driver.py crop --box {shlex.quote(box)}"
+        if mark_xy is not None:
+            cmd += f" --mark-x {int(mark_xy[0])} --mark-y {int(mark_xy[1])}"
         res = await env.exec(cmd, timeout_sec=20)
-        return _parse_json_obj(res.stdout or "")
+        data = _parse_json_obj(res.stdout or "")
+        if not data:
+            return {
+                "error": (
+                    f"gui_driver crop failed: rc={res.return_code} "
+                    f"stderr={(res.stderr or '')[:300]} stdout={(res.stdout or '')[:300]}"
+                )
+            }
+        return data
+
+    def _adaptive_crop_box(self, gx: int, gy: int, explicit_crop: str | None = None) -> str:
+        """Center a general-purpose context crop around (gx, gy) without assuming table-row layout."""
+        w, h = self.last_size
+        if explicit_crop:
+            try:
+                parts = [int(p.strip()) for p in explicit_crop.split(",")]
+                if len(parts) == 4:
+                    x1, y1, x2, y2 = parts
+                    if x2 > x1 and y2 > y1:
+                        return f"{max(0, x1)},{max(0, y1)},{min(w, x2)},{min(h, y2)}"
+            except ValueError:
+                pass
+        half_w = min(w, 640) // 2
+        half_h = min(h, 240) // 2
+        x1 = max(0, min(w - min(w, 640), gx - half_w))
+        y1 = max(0, min(h - min(h, 240), gy - half_h))
+        x2 = min(w, x1 + min(w, 640))
+        y2 = min(h, y1 + min(h, 240))
+        return f"{x1},{y1},{x2},{y2}"
 
     async def ground_target(
         self,
@@ -113,44 +218,45 @@ class GUIEngine:
         target_description: str,
         use_pro: bool = False,
         crop_box: str | None = None,
+        parent_step_id: int | None = None,
+        parent_tool_call_id: str | None = None,
     ) -> dict[str, Any]:
-        """Decoupled Grounding: fresh history-free call using ONLY the CURRENT frame."""
+        """Fresh history-free grounding on CURRENT frame + SoM ui_boxes."""
         if not self.last_annotated_b64:
             await self.capture(env)
         img_b64 = self.last_annotated_b64
-        view_note = "full screen (100px coordinate ruler overlaid)"
+        view_note = "full screen (100px coordinate ruler + numbered SoM boxes)"
+        ui_boxes_for_prompt = self.last_ui_boxes[:40]
         if crop_box:
             cropped = await self.crop_zoom(env, crop_box)
             if cropped.get("crop_b64"):
                 img_b64 = cropped["crop_b64"]
-                view_note = f"1:1 crop of box {crop_box} (ruler shows ABSOLUTE screen coordinates)"
+                view_note = f"1:1 crop of {crop_box} (ruler shows ABSOLUTE screen coordinates)"
+                if cropped.get("ui_boxes"):
+                    ui_boxes_for_prompt = list(cropped["ui_boxes"])[:40]
 
         if not img_b64:
             return {"error": "No screenshot available for grounding."}
 
-        ocr_hint = json.dumps(self.last_ocr_boxes[:40], ensure_ascii=False)
         system_prompt = (
-            "You are a precision GUI coordinate grounder. Look ONLY at the attached CURRENT frame "
-            "and read exact coordinates from the red (x) and blue (y) ruler overlays. "
+            "You are a precision GUI coordinate grounder. Inspect ONLY the attached CURRENT frame. "
+            "Set `box_id` ONLY when that numbered SoM box strictly encloses the requested control. "
+            "Otherwise set `box_id`: null and read exact (x, y) from the ruler axes.\n"
             "Return ONLY valid JSON:\n"
-            '{"x": int, "y": int, "confidence": float, "matched_label": str, "needs_zoom_box": "x1,y1,x2,y2" | null}'
+            '{"box_id": int | null, "x": int, "y": int, "confidence": float, "matched_label": str, "needs_zoom_box": "x1,y1,x2,y2" | null}'
         )
-        # Fresh single-turn message — ZERO prior screenshots or conversation history!
         messages = [
             {"role": "system", "content": system_prompt},
             {
                 "role": "user",
                 "content": [
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": f"data:image/png;base64,{img_b64}"},
-                    },
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{img_b64}"}},
                     {
                         "type": "text",
                         "text": (
                             f"View: {view_note}.\n"
-                            f"Target element to locate: {target_description}\n"
-                            f"Optional OCR SoM candidates: {ocr_hint}"
+                            f"Target element: {target_description}\n"
+                            f"SoM ui_boxes: {json.dumps(ui_boxes_for_prompt, ensure_ascii=False)}"
                         ),
                     },
                 ],
@@ -161,27 +267,64 @@ class GUIEngine:
             tier=tier,
             messages=messages,
             reasoning_effort="low" if tier == "v-pro" else None,
-            max_tokens=8192 if tier == "v-pro" else 512,
+            max_tokens=4096 if tier == "v-pro" else 512,
             response_format={"type": "json_object"},
+            log_subcall_stage="gui_ground",
+            parent_step_id=parent_step_id,
+            parent_tool_call_id=parent_tool_call_id,
         )
         parsed = _parse_json_obj(res.content)
         parsed["response_id"] = res.response_id
         parsed["grounder_model"] = res.model
 
-        # Optional automatic 1:1 crop-zoom refinement if grounder asks for zoom and budget allows.
+        snapped_box = self.resolve_box_id(parsed.get("box_id"))
+        if snapped_box and isinstance(snapped_box.get("center"), list) and len(snapped_box["center"]) == 2:
+            snap_ok = True
+            bbox = snapped_box.get("bbox")
+            if (
+                isinstance(bbox, list)
+                and len(bbox) == 4
+                and parsed.get("x") is not None
+                and parsed.get("y") is not None
+            ):
+                try:
+                    px, py = float(parsed["x"]), float(parsed["y"])
+                    bx1, by1, bx2, by2 = bbox
+                    if not (bx1 - 80 <= px <= bx2 + 80 and by1 - 80 <= py <= by2 + 80):
+                        snap_ok = False
+                except (TypeError, ValueError):
+                    pass
+            if snap_ok:
+                parsed["x"] = int(snapped_box["center"][0])
+                parsed["y"] = int(snapped_box["center"][1])
+                parsed["snapped_box_id"] = int(snapped_box["id"])
+            else:
+                parsed["box_id"] = None
+                snapped_box = None
+
         zoom_req = parsed.get("needs_zoom_box")
-        if (
+        conf = float(parsed.get("confidence", 1.0) or 0.0) if "confidence" in parsed else 1.0
+        low_conf_no_som = (snapped_box is None) and conf < 0.70
+        should_retry = (
             not crop_box
-            and isinstance(zoom_req, str)
-            and "," in zoom_req
             and self.governor.can_retry_ground()
-        ):
+            and ((isinstance(zoom_req, str) and "," in zoom_req) or (low_conf_no_som and not use_pro))
+        )
+        if should_retry:
             self.governor.consume_ground_retry()
+            retry_box = zoom_req if (isinstance(zoom_req, str) and "," in zoom_req) else None
+            if retry_box is None and "x" in parsed and "y" in parsed:
+                try:
+                    retry_box = self._adaptive_crop_box(int(parsed["x"]), int(parsed["y"]))
+                except (TypeError, ValueError):
+                    retry_box = None
             return await self.ground_target(
                 env=env,
                 target_description=target_description,
                 use_pro=True,
-                crop_box=zoom_req,
+                crop_box=retry_box,
+                parent_step_id=parent_step_id,
+                parent_tool_call_id=parent_tool_call_id,
             )
         return parsed
 
@@ -190,10 +333,15 @@ class GUIEngine:
         cmd = f"python3 /tmp/work/gui_driver.py act --ops-json {shlex.quote(ops_str)}"
         res = await env.exec(cmd, timeout_sec=35)
         data = _parse_json_obj(res.stdout or "")
-        if "screen_hash" in data:
-            self.last_screen_hash = data["screen_hash"]
-            self.last_annotated_b64 = data.get("annotated_b64")
-            self.last_ocr_boxes = list(data.get("ocr_boxes") or [])
+        if not data:
+            return {
+                "ok": False,
+                "error": (
+                    f"gui_driver act failed: rc={res.return_code} "
+                    f"stderr={(res.stderr or '')[:300]} stdout={(res.stdout or '')[:300]}"
+                ),
+            }
+        self._update_cached_frame(data)
         return data
 
     async def act_reversible(
@@ -203,45 +351,87 @@ class GUIEngine:
         ops: list[dict[str, Any]],
         intent_text: str = "",
         target_description: str | None = None,
+        modal_active: bool | None = None,
+        parent_step_id: int | None = None,
+        parent_tool_call_id: str | None = None,
     ) -> dict[str, Any]:
-        """Execute reversible GUI ops; auto-grounds if target_description is given and blocks irreversible ops."""
+        """Execute reversible GUI ops; grounds EVERY ungrounded click op (no premature break)."""
+        cloned_ops: list[dict[str, Any]] = [dict(op) if isinstance(op, dict) else {"raw": op} for op in ops]
         matched_label = ""
-        if target_description:
-            grounded = await self.ground_target(env=env, target_description=target_description)
-            if "x" not in grounded or "y" not in grounded:
-                return {"ok": False, "error": f"Grounding failed: {grounded}"}
-            matched_label = str(grounded.get("matched_label", ""))
-            # Populate x/y on the first click op lacking coordinates.
-            for op in ops:
-                if op.get("action") in ("click", "double_click", "right_click") and "x" not in op:
-                    op["x"] = int(grounded["x"])
-                    op["y"] = int(grounded["y"])
-                    break
+        resolved_kind = ""
+        resolved_color = ""
+        eff_modal = self.modal_active if modal_active is None else bool(modal_active)
 
-        if is_irreversible(intent_text=intent_text, matched_label=matched_label, ops=ops):
+        # Resolve box_ids locally (0 VLM calls) and ground ALL ungrounded click ops individually.
+        for op in cloned_ops:
+            kind = str(op.get("action") or op.get("type") or op.get("op") or "").lower()
+            if kind not in ("click", "double_click", "right_click"):
+                continue
+            if "box_id" in op and ("x" not in op or "y" not in op):
+                bid = op.pop("box_id")
+                resolved = self.resolve_box_id(bid)
+                if resolved and isinstance(resolved.get("center"), list) and len(resolved["center"]) == 2:
+                    op["x"] = int(resolved["center"][0])
+                    op["y"] = int(resolved["center"][1])
+                    resolved_kind = resolved_kind or str(resolved.get("kind", ""))
+                    resolved_color = resolved_color or str(resolved.get("color", ""))
+                    matched_label = matched_label or str(resolved.get("label") or resolved_kind)
+                else:
+                    return {
+                        "ok": False,
+                        "error": f"Unknown box_id={bid!r}. Available ui_boxes ids: {[b.get('id') for b in self.last_ui_boxes]}",
+                    }
+            elif "x" not in op or "y" not in op:
+                inline_t = str(op.pop("target", None) or op.pop("target_description", None) or target_description or "").strip()
+                if not inline_t:
+                    return {"ok": False, "error": f"Click op missing coordinates and target_description: {op}"}
+                grounded = await self.ground_target(
+                    env=env,
+                    target_description=inline_t,
+                    parent_step_id=parent_step_id,
+                    parent_tool_call_id=parent_tool_call_id,
+                )
+                if "x" not in grounded or "y" not in grounded:
+                    return {"ok": False, "error": f"Grounding failed for {inline_t!r}: {grounded}"}
+                op["x"] = int(grounded["x"])
+                op["y"] = int(grounded["y"])
+                matched_label = str(grounded.get("matched_label", "")) or matched_label
+                if grounded.get("snapped_box_id") is not None:
+                    sb = self.resolve_box_id(grounded.get("snapped_box_id"))
+                    if sb:
+                        resolved_kind = resolved_kind or str(sb.get("kind", ""))
+                        resolved_color = resolved_color or str(sb.get("color", ""))
+
+        if is_irreversible(
+            intent_text=intent_text,
+            matched_label=matched_label,
+            ops=cloned_ops,
+            modal_active=eff_modal,
+            box_kind=resolved_kind,
+            box_color=resolved_color,
+        ):
             return {
                 "ok": False,
                 "blocked": True,
                 "error": (
-                    "INTERCEPTED: This action looks irreversible (commit/approve/reject/save/send/delete). "
-                    "Use gui_act_commit with item_id, scope_attributes, reason_code, and evidence so Stage 5 can verify it first."
+                    "INTERCEPTED: Action looks irreversible (commit/approve/reject/save/send/delete or modal submit). "
+                    "Use gui_act_commit so Stage 5 can verify it first."
                 ),
             }
 
         prev_hash = self.last_screen_hash or "init"
-        sig = json.dumps(ops, sort_keys=True, ensure_ascii=False)
-        result = await self.execute_ops(env, ops)
+        sig = json.dumps(cloned_ops, sort_keys=True, ensure_ascii=False)
+        already_tried = (prev_hash, sig) in self.visited_transitions
+        result = await self.execute_ops(env, cloned_ops)
         new_hash = result.get("screen_hash")
         self.visited_transitions.add((prev_hash, sig))
 
-        # Return metadata without dumping massive base64 into text history.
-        summary = {
-            k: v for k, v in result.items() if k != "annotated_b64"
-        }
-        if result.get("diff_pct") == 0.0:
-            summary["warning"] = "NO VISUAL EFFECT (diff_pct=0.0). Refine coordinates or check window focus."
-        if new_hash == prev_hash and (prev_hash, sig) in self.visited_transitions:
-            summary["loop_hint"] = "Screen hash unchanged after action."
+        summary = {k: v for k, v in result.items() if k != "annotated_b64"}
+        if float(result.get("diff_pct") or 0.0) == 0.0 and not result.get("error"):
+            self.governor.gui_noop_clicks += 1
+            summary["warning"] = "NO VISUAL EFFECT (diff_pct=0.0). Try a different control or gui_crop_zoom."
+        if new_hash == prev_hash and already_tried:
+            summary["loop_hint"] = "REPEATED NO-OP ACTION on unchanged screen hash — change approach."
         return summary
 
     async def act_commit(
@@ -255,78 +445,140 @@ class GUIEngine:
         evidence_summary: str,
         reason_code: str | None = None,
         crop_box: str | None = None,
+        box_id: int | None = None,
         extra_ops_after_click: list[dict[str, Any]] | None = None,
+        parent_step_id: int | None = None,
+        parent_tool_call_id: str | None = None,
     ) -> tuple[dict[str, Any], GateVerdict, str]:
-        """Inline Stage 5 Pre-Commit Gate hook for irreversible GUI clicks."""
-        grounded = await self.ground_target(
-            env=env,
-            target_description=target_description,
-            use_pro=True,
-            crop_box=crop_box,
-        )
+        """Inline Stage 5 Pre-Commit Gate hook for irreversible GUI actions."""
+        resolved_box = self.resolve_box_id(box_id)
+        if resolved_box and isinstance(resolved_box.get("center"), list) and len(resolved_box["center"]) == 2:
+            grounded: dict[str, Any] = {
+                "x": int(resolved_box["center"][0]),
+                "y": int(resolved_box["center"][1]),
+                "snapped_box_id": int(resolved_box["id"]),
+                "matched_label": f"SoM[{resolved_box['id']}] ({resolved_box.get('kind', '')})",
+                "grounder_model": "som-direct",
+            }
+        else:
+            grounded = await self.ground_target(
+                env=env,
+                target_description=target_description,
+                use_pro=False,
+                crop_box=crop_box,
+                parent_step_id=parent_step_id,
+                parent_tool_call_id=parent_tool_call_id,
+            )
+
         if "x" not in grounded or "y" not in grounded:
             v = GateVerdict(
                 verdict="REJECT",
                 failure_layer="GUI_GROUNDING",
                 defect=f"Failed to ground target {target_description!r}: {grounded}",
-                fix_hint="Provide a clearer target_description or crop_box.",
+                fix_hint="Provide a clearer target_description, box_id, or crop_box.",
             )
-            return {"ok": False, "error": v.defect}, v, "grounding-failed"
+            return {"ok": False, "error": v.defect, "ui_boxes": self.last_ui_boxes[:40]}, v, "grounding-failed"
 
-        crop_b64 = None
-        if crop_box:
-            crp = await self.crop_zoom(env, crop_box)
-            crop_b64 = crp.get("crop_b64")
-        else:
-            gx, gy = int(grounded["x"]), int(grounded["y"])
-            auto_box = f"{max(0, gx-140)},{max(0, gy-80)},{gx+140},{gy+80}"
-            crp = await self.crop_zoom(env, auto_box)
-            crop_b64 = crp.get("crop_b64")
+        async def _verify_at(g: dict[str, Any]) -> tuple[GateVerdict, str]:
+            gx, gy = int(g["x"]), int(g["y"])
+            cbox = self._adaptive_crop_box(gx, gy, explicit_crop=crop_box)
+            crp = await self.crop_zoom(env, cbox, mark_xy=(gx, gy))
+            gui_intent = {
+                "item_id": item_id,
+                "target_description": target_description,
+                "matched_label": g.get("matched_label", ""),
+                "snapped_box_id": g.get("snapped_box_id"),
+                "target_xy": [gx, gy],
+                "scope_attributes": scope_attributes,
+                "reason_code": reason_code,
+                "evidence_summary": evidence_summary,
+                "ui_boxes": (crp.get("ui_boxes") or self.last_ui_boxes)[:40],
+            }
+            return await self.gate.verify_gui_action(
+                env=env,
+                instruction=instruction,
+                state=self.memory.state,
+                gui_intent=gui_intent,
+                crop_b64=crp.get("crop_b64"),
+                context_b64=self.last_annotated_b64,
+                parent_step_id=parent_step_id,
+                parent_tool_call_id=parent_tool_call_id,
+            )
 
-        gui_intent = {
-            "item_id": item_id,
-            "target_description": target_description,
-            "matched_label": grounded.get("matched_label", ""),
-            "target_xy": [int(grounded["x"]), int(grounded["y"])],
-            "scope_attributes": scope_attributes,
-            "reason_code": reason_code,
-            "evidence_summary": evidence_summary,
-        }
-        verdict, critic_resp_id = await self.gate.verify_gui_action(
-            env=env,
-            instruction=instruction,
-            state=self.memory.state,
-            gui_intent=gui_intent,
-            crop_b64=crop_b64,
-        )
+        verdict, critic_resp_id = await _verify_at(grounded)
+
+        if (
+            verdict.verdict == "REJECT"
+            and verdict.failure_layer == "GUI_GROUNDING"
+            and self.governor.can_retry_ground()
+        ):
+            self.governor.consume_ground_retry()
+            refined: dict[str, Any] = {}
+            corr_box = self.resolve_box_id(verdict.corrected_box_id)
+            if corr_box and isinstance(corr_box.get("center"), list) and len(corr_box["center"]) == 2:
+                refined = {
+                    "x": int(corr_box["center"][0]),
+                    "y": int(corr_box["center"][1]),
+                    "snapped_box_id": int(corr_box["id"]),
+                    "matched_label": f"SoM[{corr_box['id']}] (critic-corrected)",
+                }
+            elif verdict.corrected_xy and len(verdict.corrected_xy) == 2:
+                refined = {
+                    "x": int(verdict.corrected_xy[0]),
+                    "y": int(verdict.corrected_xy[1]),
+                    "matched_label": "critic-corrected-xy",
+                }
+            else:
+                cbox = self._adaptive_crop_box(int(grounded["x"]), int(grounded["y"]), explicit_crop=crop_box)
+                hint_target = f"{target_description}. Correction hint: {verdict.fix_hint or verdict.defect}"
+                refined = await self.ground_target(
+                    env=env,
+                    target_description=hint_target,
+                    use_pro=True,
+                    crop_box=cbox,
+                    parent_step_id=parent_step_id,
+                    parent_tool_call_id=parent_tool_call_id,
+                )
+            prev_xy = (int(grounded["x"]), int(grounded["y"]))
+            if "x" in refined and "y" in refined:
+                rx, ry = int(refined["x"]), int(refined["y"])
+                if abs(rx - prev_xy[0]) > 10 or abs(ry - prev_xy[1]) > 10:
+                    grounded = refined
+                    verdict, critic_resp_id = await _verify_at(grounded)
+
         if verdict.verdict != "APPROVE":
             return (
-                {
-                    "ok": False,
-                    "gate_verdict": verdict.model_dump(),
-                },
+                {"ok": False, "gate_verdict": verdict.model_dump(), "ui_boxes": self.last_ui_boxes[:40]},
                 verdict,
                 critic_resp_id,
             )
 
-        ops: list[dict[str, Any]] = [
-            {"action": "click", "x": int(grounded["x"]), "y": int(grounded["y"])}
-        ]
+        ops: list[dict[str, Any]] = [{"action": "click", "x": int(grounded["x"]), "y": int(grounded["y"])}]
         if extra_ops_after_click:
             ops.extend(extra_ops_after_click)
         exec_res = await self.execute_ops(env, ops)
+        summary = {k: v for k, v in exec_res.items() if k != "annotated_b64"}
+        summary["snapped_box_id"] = grounded.get("snapped_box_id")
+        summary["clicked_xy"] = [int(grounded["x"]), int(grounded["y"])]
+        summary["gate_verdict"] = verdict.model_dump()
+
+        if exec_res.get("error") or float(exec_res.get("diff_pct") or 0.0) == 0.0:
+            self.governor.gui_noop_clicks += 1
+            summary["ok"] = False
+            summary["warning"] = "Click had no visual effect; item NOT marked committed."
+            return summary, verdict, critic_resp_id
+
         self.memory.record_commit(
             item_id,
             {
                 "kind": "GUI_CLICK",
                 "target": target_description,
                 "xy": [int(grounded["x"]), int(grounded["y"])],
+                "snapped_box_id": grounded.get("snapped_box_id"),
                 "reason_code": reason_code,
                 "diff_pct": exec_res.get("diff_pct"),
             },
         )
         await self.memory.sync_state_to_container(env)
-        summary = {k: v for k, v in exec_res.items() if k != "annotated_b64"}
         summary["ok"] = True
-        summary["gate_verdict"] = verdict.model_dump()
         return summary, verdict, critic_resp_id

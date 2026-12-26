@@ -1,4 +1,4 @@
-"""Safe container file upload and command execution helpers (prevents E2BIG / ARG_MAX)."""
+"""Safe container file upload, download, and command execution helpers (prevents E2BIG / ARG_MAX)."""
 
 from __future__ import annotations
 
@@ -36,9 +36,10 @@ async def upload_text(
     *,
     executable: bool = False,
 ) -> None:
-    """Write UTF-8 text to `remote_path` via `env.upload_file`, avoiding Linux ARG_MAX."""
+    """Write UTF-8 text to `remote_path` via `env.upload_file`, falling back to 24KB chunked base64."""
     data = content.encode("utf-8", errors="replace")
     upload_fn = getattr(env, "upload_file", None)
+    uploaded = False
 
     if callable(upload_fn):
         tmp_path: str | None = None
@@ -49,19 +50,69 @@ async def upload_text(
             res = upload_fn(Path(tmp_path), remote_path)
             if inspect.isawaitable(res):
                 await res
-            else:
-                await _upload_chunked_via_exec(env, remote_path, data)
+                uploaded = True
+        except Exception:
+            uploaded = False
         finally:
             if tmp_path:
                 try:
                     os.unlink(tmp_path)
                 except OSError:
                     pass
-    else:
+
+    if not uploaded:
         await _upload_chunked_via_exec(env, remote_path, data)
 
     if executable:
         await env.exec(f"chmod +x {shlex.quote(remote_path)}", timeout_sec=10)
+
+
+async def download_text_or_bytes(
+    env: BaseEnvironment,
+    container_path: str,
+    max_bytes: int = 512_000,
+    *,
+    as_bytes: bool = False,
+    timeout_sec: int = 30,
+) -> str | bytes:
+    """Download up to `max_bytes` from `container_path`, falling back to bounded base64 exec read."""
+    limit = max(0, int(max_bytes))
+    download_fn = getattr(env, "download_file", None)
+    raw: bytes | None = None
+
+    if callable(download_fn):
+        tmp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(delete=False) as tf:
+                tmp_path = tf.name
+            res = download_fn(container_path, Path(tmp_path))
+            if inspect.isawaitable(res):
+                await res
+                with open(tmp_path, "rb") as rf:
+                    raw = rf.read(limit)
+        except Exception:
+            raw = None
+        finally:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    if raw is None:
+        script = (
+            "import base64, sys; "
+            f"data = open({container_path!r}, 'rb').read({limit}); "
+            "sys.stdout.write(base64.b64encode(data).decode('ascii'))"
+        )
+        res = await env.exec(f"python3 -c {shlex.quote(script)}", timeout_sec=timeout_sec)
+        b64 = (res.stdout or "").strip()
+        if getattr(res, "return_code", 0) != 0 and not b64:
+            stderr = (getattr(res, "stderr", "") or "").strip()
+            raise FileNotFoundError(f"Failed to download {container_path}: {stderr}")
+        raw = base64.b64decode(b64) if b64 else b""
+
+    return raw if as_bytes else raw.decode("utf-8", errors="replace")
 
 
 async def exec_safe(

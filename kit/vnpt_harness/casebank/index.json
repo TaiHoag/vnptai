@@ -1,0 +1,146 @@
+[
+  {
+    "id": "gui_workflow",
+    "task_type": "GUI_HTTP",
+    "difficulty": "HARD",
+    "priority": 100,
+    "file": "cards/gui_workflow.md",
+    "triggers": {
+      "topologies": ["GUI_HTTP", "GUI_X11"],
+      "capabilities": ["gui_http", "gui_x11"],
+      "local_host_mode": "none",
+      "requires_session": false,
+      "exts": [],
+      "multi_dir": false,
+      "scanned_pdf": false,
+      "xlsx_docs": false,
+      "min_input_files": 0,
+      "keywords": []
+    },
+    "verify_checks": [
+      "Every in-scope item claimed processed has a verified gui_act_commit record and visual diff_pct > 0.",
+      "Scroll direction follows dy > 0 for DOWN and dy < 0 for UP on both HTTP and X11 stacks.",
+      "Never touch out-of-scope items or write /app/output/ files when the task specifies in-app submission only."
+    ]
+  },
+  {
+    "id": "http_portal",
+    "task_type": "BIZ_HTTP",
+    "difficulty": "MEDIUM",
+    "priority": 90,
+    "file": "cards/http_portal.md",
+    "triggers": {
+      "topologies": ["BIZ_HTTP"],
+      "capabilities": ["is_multi_service", "has_http_portal"],
+      "local_host_mode": "non_gui_local",
+      "requires_session": true,
+      "exts": [],
+      "multi_dir": false,
+      "scanned_pdf": false,
+      "xlsx_docs": false,
+      "min_input_files": 0,
+      "keywords": []
+    },
+    "verify_checks": [
+      "Session cookie is normalized once (no double session=session= prefix) and never overwritten via curl -c.",
+      "Paginated fetch asserts parsed_rows == raw_html_row_count per page and cross-checks item sums against totals.",
+      "HTTP 302/303 POST redirects are treated as succeeded mutations (no duplicate resends) and confirmed via GET read-back."
+    ]
+  },
+  {
+    "id": "xml_reconcile",
+    "task_type": "CLI_DATA",
+    "difficulty": "HARD",
+    "priority": 88,
+    "file": "cards/xml_reconcile.md",
+    "triggers": {
+      "topologies": [],
+      "capabilities": ["has_xml"],
+      "local_host_mode": "none",
+      "requires_session": false,
+      "exts": [".xml"],
+      "multi_dir": false,
+      "scanned_pdf": false,
+      "xlsx_docs": false,
+      "min_input_files": 0,
+      "keywords": ["hóa đơn điện tử", "e-invoice", "đối chiếu ba bên", "3-way reconciliation"]
+    },
+    "verify_checks": [
+      "Extract XML documents with extract.py xml-dump and normalize canonical invoice/PO/tax-code keys in Python.",
+      "Enforce duplicate invoice protection on (seller_tax_code, invoice_serial, invoice_number) and SHA-256 hash.",
+      "Assert matched + unmatched + duplicate + cancelled == total_input_records before output or commit."
+    ]
+  },
+  {
+    "id": "doc_vision_ocr",
+    "task_type": "DOC_OCR",
+    "difficulty": "MEDIUM",
+    "priority": 84,
+    "file": "cards/doc_vision_ocr.md",
+    "triggers": {
+      "topologies": [],
+      "capabilities": ["has_scanned_pdfs", "has_images", "has_heavy_scans"],
+      "local_host_mode": "none",
+      "requires_session": false,
+      "exts": [".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"],
+      "multi_dir": false,
+      "scanned_pdf": true,
+      "xlsx_docs": false,
+      "min_input_files": 0,
+      "keywords": ["viết tay", "handwriting", "con dấu", "bản quét", "chữ ký"]
+    },
+    "verify_checks": [
+      "For >=3 scans/images, render pages with extract.py pdf-pages and triage via batch_inspect_documents.",
+      "Crop-zoom handwriting, red stamps, strikethroughs, checkboxes, and blurry digits with escalation enabled.",
+      "Cross-check digits vs written-in-words totals and qty * unit_price == line_total in Python."
+    ]
+  },
+  {
+    "id": "fs_logs_config",
+    "task_type": "FS_OPS",
+    "difficulty": "MEDIUM",
+    "priority": 80,
+    "file": "cards/fs_logs_config.md",
+    "triggers": {
+      "topologies": [],
+      "capabilities": ["has_logs", "has_archives", "has_docx", "has_configs"],
+      "local_host_mode": "none",
+      "requires_session": false,
+      "exts": [".gz", ".log", ".1", ".2", ".conf", ".ini", ".env", ".service", ".jobs", ".docx", ".zip", ".tar", ".tgz"],
+      "multi_dir": true,
+      "scanned_pdf": false,
+      "xlsx_docs": false,
+      "min_input_files": 12,
+      "keywords": ["nhật ký", "cấu hình", "sao lưu", "phụ lục", "addendum"]
+    },
+    "verify_checks": [
+      "All read-only source directories remain unmodified; nested /app/output/<subdir>/ layout matches specification.",
+      "Chronological addendum/override precedence and authority approvals are verified before applying changes.",
+      "processed_count == discovered_count and no raw personal identifiers leak unless explicitly requested."
+    ]
+  },
+  {
+    "id": "tabular_ooxml",
+    "task_type": "TABULAR_OOXML",
+    "difficulty": "MEDIUM",
+    "priority": 76,
+    "file": "cards/tabular_ooxml.md",
+    "triggers": {
+      "topologies": [],
+      "capabilities": ["has_xlsx", "has_tabular", "has_legacy_encoding"],
+      "local_host_mode": "none",
+      "requires_session": false,
+      "exts": [".xlsx", ".xlsm", ".xls", ".csv", ".tsv"],
+      "multi_dir": false,
+      "scanned_pdf": false,
+      "xlsx_docs": true,
+      "min_input_files": 0,
+      "keywords": ["excel", "xlsx", "bảng tính", "spreadsheet", "tcvn3", "vni-windows", "viscii", "cp1258", "bảng mã"]
+    },
+    "verify_checks": [
+      "Template edits use extract.py xlsx-patch without LibreOffice overwrite; from-scratch workbooks pass --from-scratch.",
+      "LibreOffice formula check reports zero #REF!, #NAME?, #VALUE!, #DIV/0!, #N/A, #NUM!, or Err: errors.",
+      "Non-UTF-8 inputs are byte-inspected via extract.py hex-dump and decoded programmatically; outputs are UTF-8."
+    ]
+  }
+]
