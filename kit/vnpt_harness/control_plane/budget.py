@@ -1,4 +1,4 @@
-"""Budget, wall-clock phase, token quota, and telemetry governor for a single Track 2 trial."""
+"""Budget, wall-clock phase, token quota, and telemetry governor for a single Track 2 v6 trial."""
 
 from __future__ import annotations
 
@@ -34,15 +34,16 @@ class TokenStats:
 
 @dataclass
 class BudgetAndTimeGovernor:
-    """Enforces wall-clock phases, retry/critic budgets, token quotas, and run telemetry."""
+    """Enforces wall-clock phases, retry/audit budgets, generous accuracy-first token limits, and telemetry."""
 
     timeout_sec: float = 600.0
     max_gate_retries: int = 2
-    max_ground_retries: int = 2
-    max_loop_escalations: int = 2
-    max_main_loop_pro_rescues: int = 3
-    max_tokens_budget: int = 480_000
-    max_gui_critic_calls: int = 12
+    max_ground_retries: int = 3
+    max_loop_escalations: int = 3
+    max_main_loop_pro_rescues: int = 60  # Legacy telemetry field; v6 is Pro-First.
+    max_xhigh_escalations: int = 2
+    max_tokens_budget: int = 1_200_000  # Accuracy-first cap; soft warn at 75% (900K).
+    max_gui_critic_calls: int = 24
     clock: Callable[[], float] = time.monotonic
 
     start_ts: float = field(default=0.0)
@@ -50,6 +51,7 @@ class BudgetAndTimeGovernor:
     ground_retries: int = 0
     loop_escalations_used: int = 0
     pro_rescue_turns: int = 0
+    xhigh_escalations_used: int = 0
     gui_critic_calls: int = 0
     usage_by_model: dict[str, TokenStats] = field(default_factory=dict)
     usage_by_stage: dict[str, TokenStats] = field(default_factory=dict)
@@ -85,11 +87,11 @@ class BudgetAndTimeGovernor:
         """Compute current execution phase based on elapsed wall-clock time."""
         elapsed = self.elapsed_sec()
         scale = self.timeout_sec / 600.0 if self.timeout_sec > 0 else 1.0
-        if elapsed >= 570.0 * scale:
+        if elapsed >= 575.0 * scale:
             return "EMERGENCY_FLUSH"
-        if elapsed >= 530.0 * scale:
+        if elapsed >= 540.0 * scale:
             return "FINALIZE"
-        if elapsed >= 390.0 * scale:
+        if elapsed >= 420.0 * scale:
             return "CONVERGE"
         return "NORMAL"
 
@@ -97,16 +99,19 @@ class BudgetAndTimeGovernor:
         return self.gate_retries < self.max_gate_retries and self.remaining_sec() >= 45.0
 
     def can_retry_ground(self) -> bool:
-        return self.ground_retries < self.max_ground_retries and self.remaining_sec() >= 60.0
+        return self.ground_retries < self.max_ground_retries and self.remaining_sec() >= 50.0
 
     def can_escalate_loop(self) -> bool:
         return self.loop_escalations_used < self.max_loop_escalations and self.remaining_sec() >= 75.0
 
     def can_pro_rescue(self) -> bool:
-        return self.pro_rescue_turns < self.max_main_loop_pro_rescues and self.remaining_sec() >= 60.0
+        return self.pro_rescue_turns < self.max_main_loop_pro_rescues and self.remaining_sec() >= 45.0
+
+    def can_escalate_xhigh(self) -> bool:
+        return self.xhigh_escalations_used < self.max_xhigh_escalations and self.remaining_sec() >= 140.0
 
     def can_call_gui_critic(self) -> bool:
-        return self.gui_critic_calls < self.max_gui_critic_calls and self.remaining_sec() >= 45.0
+        return self.gui_critic_calls < self.max_gui_critic_calls and self.remaining_sec() >= 18.0
 
     def consume_gate_retry(self) -> None:
         self.gate_retries += 1
@@ -120,11 +125,19 @@ class BudgetAndTimeGovernor:
     def consume_pro_rescue(self) -> None:
         self.pro_rescue_turns += 1
 
+    def consume_xhigh_escalation(self) -> None:
+        self.xhigh_escalations_used += 1
+
     def consume_gui_critic_call(self) -> None:
         self.gui_critic_calls += 1
 
-    def request_timeout_sec(self) -> float:
-        return min(90.0, max(15.0, self.remaining_sec() - 15.0))
+    def request_timeout_sec(self, reasoning_effort: str | None = None) -> float:
+        rem = max(15.0, self.remaining_sec() - 15.0)
+        if reasoning_effort == "xhigh":
+            return min(150.0, rem)
+        if reasoning_effort == "medium":
+            return min(120.0, rem)
+        return min(90.0, rem)
 
     def record_usage(
         self,
@@ -196,7 +209,7 @@ class BudgetAndTimeGovernor:
         return round(self.total_cached_tokens() / max(1, self.total_prompt_tokens()), 4)
 
     def token_soft_warn(self) -> bool:
-        return self.total_tokens() >= int(self.max_tokens_budget * 0.70)
+        return self.total_tokens() >= int(self.max_tokens_budget * 0.75)
 
     def token_budget_exceeded(self) -> bool:
         return self.total_tokens() >= self.max_tokens_budget
@@ -228,7 +241,7 @@ class BudgetAndTimeGovernor:
             "gate_retries": f"{self.gate_retries}/{self.max_gate_retries}",
             "ground_retries": f"{self.ground_retries}/{self.max_ground_retries}",
             "loop_escalations": f"{self.loop_escalations_used}/{self.max_loop_escalations}",
-            "pro_rescue_turns": f"{self.pro_rescue_turns}/{self.max_main_loop_pro_rescues}",
+            "xhigh_escalations": f"{self.xhigh_escalations_used}/{self.max_xhigh_escalations}",
             "gui_critic_calls": f"{self.gui_critic_calls}/{self.max_gui_critic_calls}",
             "total_tokens": self.total_tokens(),
             "max_tokens_budget": self.max_tokens_budget,

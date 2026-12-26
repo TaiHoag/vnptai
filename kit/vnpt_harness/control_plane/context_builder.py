@@ -1,4 +1,4 @@
-"""Layer [C] Context Builder: Cache-stable frozen Zone 1 system prompt and Stage 1 manifest formatter."""
+"""Layer [C] v6.0 Context Builder: Concise, high-signal system prompt & fact-complete Stage 1 manifest."""
 
 from __future__ import annotations
 
@@ -15,9 +15,30 @@ if TYPE_CHECKING:
 _IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"})
 _PRIORITY_EXTS = frozenset({".xml", ".docx", ".xlsx", ".xls", ".pdf"})
 _PRIORITY_NAME_HINTS = (
-    "policy", "rule", "quy_che", "quy-che", "quyche", "addendum", "phu_luc", "phu-luc",
-    "phuluc", "amend", "override", "update", "cap_nhat", "dieu_chinh", "thong_bao", "readme", "note",
+    "policy",
+    "rule",
+    "quy_che",
+    "quy-che",
+    "quyche",
+    "quy_uoc",
+    "chinh_sach",
+    "addendum",
+    "phu_luc",
+    "phu-luc",
+    "phuluc",
+    "bo_sung",
+    "amend",
+    "override",
+    "update",
+    "cap_nhat",
+    "dieu_chinh",
+    "dinh_chinh",
+    "thong_bao",
+    "readme",
+    "note",
 )
+
+_INLINE_POLICY_CHAR_CAP = 24_000
 
 
 def _is_priority_file(entry: dict[str, Any]) -> bool:
@@ -30,12 +51,12 @@ def _is_priority_file(entry: dict[str, Any]) -> bool:
     return any(h in name for h in _PRIORITY_NAME_HINTS)
 
 
-def _format_portal_map_section(portal_map: list[Any], max_chars: int = 2500) -> str:
-    """Render a compact pre-fetched portal map section strictly capped at max_chars."""
+def _format_portal_map_section(portal_map: list[Any], max_chars: int = 3_200) -> str:
+    """Render a compact pre-fetched portal map section capped at max_chars."""
     header = (
-        "### PRE-FETCHED PORTAL MAP (/tmp/work/portal_map.json)\n"
-        "_Landing pages & dirs (`/tmp/work/extracted`, `/tmp/work/staged_output`) are already prepared — "
-        "do NOT waste turns on `mkdir -p`, `cat /app/.session`, or re-fetching root pages._\n"
+        "### PRE-FETCHED PORTAL MAP (`/tmp/work/portal_map.json`)\n"
+        "_Workspace dirs (`/tmp/work/extracted`, `/tmp/work/staged_output`) and landing pages are already ready — "
+        "do NOT waste turns on `mkdir -p`, `ls`, or `cat /app/.session`._\n"
     )
     entries = [e for e in portal_map if isinstance(e, dict)]
     if not entries:
@@ -43,7 +64,7 @@ def _format_portal_map_section(portal_map: list[Any], max_chars: int = 2500) -> 
 
     lines: list[str] = [header]
     used = len(header)
-    per_entry_preview = max(120, min(320, (max_chars - used) // max(1, len(entries)) // 2))
+    per_entry_preview = max(120, min(360, (max_chars - used) // max(1, len(entries)) // 2))
 
     for entry in entries:
         url = str(entry.get("url") or "").strip()
@@ -63,7 +84,7 @@ def _format_portal_map_section(portal_map: list[Any], max_chars: int = 2500) -> 
         raw_links = entry.get("links") or []
         if isinstance(raw_links, list) and raw_links:
             fmt_links: list[str] = []
-            for lk in raw_links[:12]:
+            for lk in raw_links[:14]:
                 if isinstance(lk, dict):
                     href = str(lk.get("href") or "").strip()
                     txt = " ".join(str(lk.get("text") or "").split())[:40]
@@ -77,19 +98,16 @@ def _format_portal_map_section(portal_map: list[Any], max_chars: int = 2500) -> 
         raw_forms = entry.get("forms") or []
         if isinstance(raw_forms, list) and raw_forms:
             fmt_forms: list[str] = []
-            for fm in raw_forms[:5]:
+            for fm in raw_forms[:6]:
                 if isinstance(fm, dict):
                     method = str(fm.get("method") or "GET").upper()
                     action = str(fm.get("action") or "").strip()
                     inputs = fm.get("inputs") or []
-                    if isinstance(inputs, list):
-                        in_names = [
-                            str(i.get("name") or i.get("id") or "") if isinstance(i, dict) else str(i)
-                            for i in inputs[:8]
-                        ]
-                        in_names = [n for n in in_names if n]
-                    else:
-                        in_names = []
+                    in_names = [
+                        str(i.get("name") or i.get("id") or "") if isinstance(i, dict) else str(i)
+                        for i in (inputs[:8] if isinstance(inputs, list) else [])
+                    ]
+                    in_names = [n for n in in_names if n]
                     fmt_forms.append(f"{method} {action}" + (f" [{', '.join(in_names)}]" if in_names else ""))
             if fmt_forms:
                 chunk_lines.append("  - forms: " + "; ".join(fmt_forms))
@@ -140,7 +158,7 @@ def build_system_prompt(
     manifest: EnvManifest,
     route: RouteDecision | None = None,
 ) -> str:
-    """Build byte-stable frozen Zone 1 system prompt (computed once per trial)."""
+    """Build concise, high-signal v6.0 system prompt (optimized for 0% gateway KV cache & max accuracy)."""
     card_blocks: list[str] = []
     verify_checks: list[str] = []
     loaded_names: list[str] = []
@@ -149,54 +167,104 @@ def build_system_prompt(
         if isinstance(item, tuple):
             fname, content = item
             loaded_names.append(fname)
-            card_blocks.append(f"---\n{content}")
+            card_blocks.append(f"---\n{content.strip()}")
         else:
             loaded_names.append(item.id)
-            card_blocks.append(f"---\n{item.content}")
+            card_blocks.append(f"---\n{item.content.strip()}")
             for chk in item.verify_checks:
                 if chk not in verify_checks:
                     verify_checks.append(chk)
 
     dirs_note = ", ".join(manifest.input_dirs) if manifest.input_dirs else "/app/files/"
-    route_block = ""
-    if route is not None:
-        route_block = (
-            f"\nRoute: topology={route.topology} | task_type={route.task_type} | "
-            f"difficulty={route.difficulty} | multi_svc={route.is_multi_service} | "
-            f"heavy_scans={route.has_heavy_scans} | needs_upfront_policy={route.needs_upfront_policy} | "
-            f"cards={loaded_names}\n"
-        )
-    if verify_checks:
-        checks_text = "\n".join(f"- {c}" for c in verify_checks[:8])
-        route_block += f"\nVerification Checklist (also checked by Stage 5):\n{checks_text}\n"
+    helper_cheatsheet = (
+        "Pre-deployed pure-stdlib helpers in `/tmp/work/extract.py` (use instead of slow loops or missing packages):\n"
+        "- `fetch-pages --urls-json '[...]' --workers 8 --parse-html --out-dir /tmp/work/extracted` (fast concurrent authenticated crawl)\n"
+        "- `fetch-file <url> --out /tmp/work/extracted/<name>` (download email/portal attachments cleanly)\n"
+        "- `xlsx-dump <file.xlsx>` (rows have `row['cols']['A']` AND `row['cells']['A2']`)\n"
+        "- `xlsx-patch <src.xlsx> <dst.xlsx> --updates-file <updates.json>` (edits templates preserving styles/formulas — NEVER hack XLSX XML with zipfile)\n"
+        "- `docx-text <file.docx>` | `xml-dump <file.xml>` | `hex-dump <legacy_file>` | `pdf-pages <file.pdf> --dpi 180 --pages 1-5`"
+    )
 
-    skill_section = ""
-    if card_blocks:
-        skill_section = f"\nLoaded Casebank cards ({len(card_blocks)}):\n" + "\n\n".join(card_blocks)
-
-    rules: list[str] = [
-        f"1. Input protection: NEVER modify/delete/add files under read-only dirs ({dirs_note}) or `/app/.session` / `/app/.gui_token`.",
-        "2. Workflow: extract raw data into `/tmp/work/extracted/` in `readonly` mode -> stage deliverables in `/tmp/work/staged_output/` -> call `submit_action_plan` (Stage 5 Gate) -> write `/app/output/` & approved mutations -> call `finish_task`.",
-        "3. Compute arithmetic, dates, and constraints in Python — never in prose.",
-        "4. Turn-Latency Discipline (2-Step Inspect-DOM-Then-Batch): Inspect 1 sample structure first, then batch remaining fetches/reads in ONE Python script; use `patch_file` for edits. Emit tool calls directly with zero narrative prose before tool calls.",
-    ]
-    if route is None or route.needs_upfront_policy:
-        rules.append(
-            "5. Policy Solver Delegation: When `needs_upfront_policy=True`, save structured raw data under `/tmp/work/extracted/` first, then delegate multi-rule computation to `compile_policy_solver` (`v-pro`) rather than hand-writing solver scripts."
-        )
     if manifest.is_gui:
-        rules.append(
-            f"{len(rules) + 1}. GUI: prefer `box_id` clicks (scroll: dy>0 DOWN, dy<0 UP); use `gui_act_commit` only for irreversible actions."
+        gui_isolation_note = (
+            "   - **GUI_HTTP Isolation:** The target web portal / webmail runs inside the remote Chromium browser behind `gui.local` "
+            "and is NOT directly reachable by `curl`/shell from your container. NEVER waste turns probing `curl`, `/app/.gui_token`, "
+            "`getent`, `/etc/hosts`, `ps`, or `find /` for webmail/portal URLs — use `gui_observe`, `gui_crop_zoom`, "
+            "`gui_act_reversible`, and `gui_act_commit` exclusively for browser interactions (use `run_shell` ONLY for local "
+            "files under `/app/` or Python arithmetic / `/tmp/work/staged_output/`).\n"
+            if manifest.topology == "GUI_HTTP"
+            else "   - **GUI_X11 Desktop:** Interact with the desktop app exclusively via `gui_observe`, `gui_crop_zoom`, `gui_act_reversible`, and `gui_act_commit` (never invoke `xdotool` via `run_shell`).\n"
         )
+        workflow_rules = (
+            "1. **E3 Input Protection:** NEVER modify/delete/add files under protected dirs "
+            f"({dirs_note}) or `/app/.session` / `/app/.gui_token`.\n"
+            "2. **Visual-Action Protocol:** Start with `gui_observe` (crisp 50/100px ruler). Use `gui_crop_zoom` at 1:1 "
+            "to read stamps, signatures, handwritten numbers, dates, and small buttons. Batch reversible steps "
+            "(click row/tab, fill fields with `clear_first: true`, scroll `dy>0` DOWN / `dy<0` UP) in `gui_act_reversible`.\n"
+            f"{gui_isolation_note}"
+            "3. **Scope Manifest First:** Before any irreversible click, discover ALL items across all pages/scrolls and record "
+            "them in `update_state(gui_scope_manifest={item_id: {in_scope, decision, reason_code, status}})`. "
+            "Verify every policy rule in Python if arithmetic/limits/balances apply.\n"
+            "4. **Verified Commits:** Execute every Approve/Reject/Save/Submit/Send click via `gui_act_commit(item_id, x, y, ...)` "
+            "and confirm visual state change on screen. NEVER touch out-of-scope items. "
+            "If `/app/output/` deliverables are also required, stage them under `/tmp/work/staged_output/` and call `submit_action_plan`.\n"
+            "5. **Hard Completion:** Do NOT call `finish_task` until every `in_scope` item is `COMMITTED_VERIFIED` on screen."
+        )
+    else:
+        workflow_rules = (
+            "1. **E3 Input Protection:** NEVER modify/delete/add files under protected dirs "
+            f"({dirs_note}) or `/app/.session` / `/app/.gui_token`.\n"
+            "2. **Fast Batched Extraction:** Inspect structure in 2-4 batched commands, then crawl/parse ALL remaining sources in ONE parallel Python script "
+            "or `extract.py fetch-pages --workers 8 --parse-html` into `/tmp/work/extracted/`. Never re-read verbatim pre-extracted docs; move to writing `/tmp/work/solver.py` early (by Step 6-8).\n"
+            "3. **Unified Verified Solver (`/tmp/work/solver.py`):** Write ONE clean, data-driven, strictly read-only Python script "
+            "that reads raw extracted/input files, enforces EVERY policy rule, exception, date/period boundary "
+            "(for closing-day / period-shift rules, check BOTH outflows shifted out AND prior-period events shifted INTO the target period), "
+            "and chronological addendum/override literally, asserts non-zero parsed rows & arithmetic invariants, stages deliverables directly under "
+            "`/tmp/work/staged_output/<rel_path>`, and prints a concise per-record verification trace to stdout.\n"
+            "4. **Transactional Commit via `submit_action_plan`:** Pass `outputs`, `policy_checklist` (one entry per policy clause), "
+            "`solver_path`, and for state-mutating tasks either structured `external_mutations` (with `idempotency_key`, `method`, `url`, `json`/`form`) "
+            "OR a verified one-shot `commit_script` (e.g. `/tmp/work/commit_mutations.py`). On Gate APPROVE, the harness AUTOMATICALLY and IDEMPOTENTLY "
+            "promotes outputs to `/app/output/` and executes your mutations ONCE — NEVER manually re-send mutations after APPROVE!\n"
+            "5. **Readback & Finish:** Verify mutated HTTP state via GET (if applicable) and call `finish_task`."
+        )
+
+    route_line = (
+        f"Topology: {manifest.topology} | requires_output_files={manifest.requires_output_files}"
+        + (f" | task_type={route.task_type} | difficulty={route.difficulty}" if route else "")
+    )
+    checks_block = ""
+    if verify_checks:
+        checks_block = "\nChecklist:\n" + "\n".join(f"- {c}" for c in verify_checks[:6])
+    cards_block = ""
+    if card_blocks:
+        cards_block = "\nModality Notes:\n" + "\n".join(card_blocks)
 
     return (
-        "You are an autonomous enterprise builder agent inside a Docker container (VNPT AI Hackathon 2026 Track 2).\n"
-        "Strict rules:\n"
-        + "\n".join(rules)
-        + f"\n\nDetected topology: {manifest.topology} | requires_output_files={manifest.requires_output_files}\n"
-        + route_block
-        + skill_section
+        "You are an autonomous principal engineer inside a Docker container (VNPT AI Hackathon 2026 Track 2).\n"
+        "Accuracy and consistency are paramount: verify every clause, edge case, and calculation in code; emit tool calls directly without narrative fluff.\n\n"
+        f"{workflow_rules}\n\n"
+        f"{helper_cheatsheet}\n\n"
+        f"{route_line}"
+        f"{checks_block}"
+        f"{cards_block}"
     )
+
+
+def _sort_policy_docs_chronological(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Place override/addendum and newest-dated docs first so nothing critical gets truncated."""
+    def _key(doc: dict[str, Any]) -> tuple[int, int, str]:
+        path = str(doc.get("path") or "").lower()
+        hints = doc.get("override_hints") or []
+        dates = doc.get("dates") or []
+        is_ovr = 0 if (hints or any(k in path for k in ("bo_sung", "phu_luc", "addendum", "override", "errata", "dinh_chinh", "dieu_chinh"))) else 1
+        date_rank = 0
+        if dates:
+            mx = max(str(d) for d in dates).replace("-", "")
+            if mx.isdigit():
+                date_rank = -int(mx)
+        return (is_ovr, date_rank, path)
+
+    return sorted(docs, key=_key)
 
 
 def format_manifest_block(instruction: str, manifest: EnvManifest) -> str:
@@ -258,17 +326,20 @@ def format_manifest_block(instruction: str, manifest: EnvManifest) -> str:
     block = (
         f"### TASK INSTRUCTION\n{instruction.strip()}\n\n"
         f"### STAGE 1 ENVIRONMENT MANIFEST\n```json\n{json.dumps(compact, ensure_ascii=False, indent=2)}\n```\n"
-        "_Full file-by-file inventory (no truncation) is saved at `/tmp/work/manifest.json`._\n\n"
+        "_Full file-by-file inventory is at `/tmp/work/manifest.json`._\n\n"
     )
 
     portal_map = getattr(manifest, "portal_map", None)
     if portal_map:
-        block += _format_portal_map_section(list(portal_map), max_chars=2500) + "\n\n"
+        block += _format_portal_map_section(list(portal_map), max_chars=3_200) + "\n\n"
 
     if priority_docs:
+        shown = priority_docs[:40]
+        extra_note = f"\n- ... ({len(priority_docs) - 40} more in /tmp/work/manifest.json)" if len(priority_docs) > 40 else ""
         block += (
-            f"### PRIORITY INPUT FILES ({len(priority_docs)} flagged: policy/addendum/xml/docx/xlsx/pdf/images)\n"
-            + "\n".join(f"- {p}" for p in priority_docs)
+            f"### PRIORITY INPUT FILES ({len(priority_docs)})\n"
+            + "\n".join(f"- {p}" for p in shown)
+            + extra_note
             + "\n\n"
         )
 
@@ -277,19 +348,24 @@ def format_manifest_block(instruction: str, manifest: EnvManifest) -> str:
         block += "### VISUAL / SCANNED DOCUMENT INPUTS\n"
         if heavy_visual:
             block += (
-                "Multiple scanned PDFs/images detected. Prefer `batch_inspect_documents(paths=[...], question=..., escalate_pro=True)` "
-                "for parallel `v-flash` extraction with `v-pro` escalation on handwriting/stamps/tables.\n"
+                "Multiple scanned PDFs/images detected. Use `batch_inspect_documents(paths=[...], question=..., escalate_pro=True)` "
+                "for parallel `v-flash` extraction + high-DPI `v-pro` (`medium`) verification of stamps/handwriting/tables.\n"
+            )
+        else:
+            block += (
+                "For clear single-page scans/images, 1 full-page `inspect_image` plus at most 1-2 targeted crops on genuinely "
+                "ambiguous digits, stamps, or handwritten edits is sufficient; avoid redundant crops once values are clear.\n"
             )
         if scanned_pdfs:
             block += (
-                f"Scanned / image-only PDFs ({len(scanned_pdfs)} — no embedded text layer):\n"
-                + "\n".join(f"- {p}" for p in scanned_pdfs)
+                f"Scanned / image-only PDFs ({len(scanned_pdfs)}):\n"
+                + "\n".join(f"- {p}" for p in scanned_pdfs[:30])
                 + "\n"
             )
         if image_inputs:
             block += (
                 f"Image files ({len(image_inputs)}):\n"
-                + "\n".join(f"- {p}" for p in image_inputs)
+                + "\n".join(f"- {p}" for p in image_inputs[:30])
                 + "\n"
             )
         block += "\n"
@@ -297,34 +373,38 @@ def format_manifest_block(instruction: str, manifest: EnvManifest) -> str:
     if legacy_inputs:
         block += (
             "### LEGACY NON-UTF-8 FILES DETECTED\n"
-            "Inspect raw bytes with `python3 /tmp/work/extract.py hex-dump <path>` and decode per policy docs:\n"
+            "Inspect raw bytes with `python3 /tmp/work/extract.py hex-dump <path>` and decode programmatically per policy:\n"
             + "\n".join(
                 f"- {f.get('path')} (hex_preview={str(f.get('hex_preview', ''))[:120]})"
-                for f in legacy_inputs
+                for f in legacy_inputs[:20]
             )
             + "\n\n"
         )
 
     if manifest.policy_docs:
+        ordered_docs = _sort_policy_docs_chronological(list(manifest.policy_docs))
         doc_chunks: list[str] = []
         used = 0
-        for doc in manifest.policy_docs:
+        for doc in ordered_docs:
             preview = str(doc.get("preview", ""))
-            rem = max(0, 12_000 - used)
+            rem = max(0, _INLINE_POLICY_CHAR_CAP - used)
+            if rem <= 200:
+                doc_chunks.append(
+                    f"#### {doc.get('path')} (NOT INLINED — READ FULL TEXT AT `{doc.get('saved_path')}`, {doc.get('total_chars')} chars)"
+                )
+                continue
             snippet = preview[:rem]
             used += len(snippet)
             if doc.get("scanned_pdf"):
-                note = " (SCANNED_IMAGE_ONLY_PDF — use inspect_image or batch_inspect_documents)"
+                note = " (SCANNED_IMAGE_ONLY_PDF — use `inspect_image` or `batch_inspect_documents`)"
             elif doc.get("truncated") or len(snippet) < int(doc.get("total_chars", 0)):
-                note = f" (truncated; full text saved at {doc.get('saved_path')})"
+                note = f" (TRUNCATED — full text saved at `{doc.get('saved_path')}`, {doc.get('total_chars')} chars)"
             else:
-                note = f" (full text, {doc.get('total_chars')} chars)"
+                note = f" (full text, {doc.get('total_chars')} chars, saved at `{doc.get('saved_path')}`)"
             doc_chunks.append(f"#### {doc.get('path')}{note}\n```\n{snippet}\n```")
-            if used >= 12_000:
-                break
         block += (
-            "### VERBATIM EXTRACTED POLICY / TEXT DOCS\n"
-            "_Non-truncated docs above are already loaded verbatim — do NOT re-read them with shell commands._\n\n"
+            "### VERBATIM EXTRACTED POLICY / TEXT DOCS (overrides/newest first)\n"
+            "_Full texts of all non-truncated docs above are ALREADY loaded — do NOT re-run `pdftotext`/`cat` on them._\n\n"
             + "\n\n".join(doc_chunks)
             + "\n\n"
         )
@@ -334,14 +414,17 @@ def format_manifest_block(instruction: str, manifest: EnvManifest) -> str:
         used_xl = 0
         for doc in manifest.xlsx_docs:
             preview = str(doc.get("preview", ""))
-            rem = max(0, 4_000 - used_xl)
+            rem = max(0, 5_000 - used_xl)
             snippet = preview[:rem]
             used_xl += len(snippet)
-            note = f" (sheets={doc.get('sheets')}; full JSON saved at {doc.get('saved_path')})"
+            note = f" (sheets={doc.get('sheets')}; full JSON saved at `{doc.get('saved_path')}`)"
             xl_chunks.append(f"#### {doc.get('path')}{note}\n```json\n{snippet}\n```")
-            if used_xl >= 4_000:
+            if used_xl >= 5_000:
                 break
-        block += "### PRE-EXTRACTED EXCEL WORKBOOKS (STDLIB JSON)\n" + "\n\n".join(xl_chunks) + "\n\n"
+        block += "### PRE-EXTRACTED EXCEL WORKBOOKS (STDLIB JSON — read `row['cols']['A']`)\n" + "\n\n".join(xl_chunks) + "\n\n"
 
-    block += "Start by extracting any remaining inputs (HTTP portals, XML/DOCX/archives, scanned PDFs, images) into /tmp/work/extracted/."
+    if manifest.is_gui:
+        block += "Start by calling `gui_observe` to inspect the live screen."
+    else:
+        block += "Proceed immediately to batch-extract any remaining data (portals, attachments, XML/DOCX/archives, images) and write `/tmp/work/solver.py`."
     return block

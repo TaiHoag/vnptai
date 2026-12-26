@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shlex
+import time
 from typing import Any
 
 from harbor.environments.base import BaseEnvironment
@@ -15,10 +16,11 @@ from ..control_plane.dispatcher import ContextOverflowError, ModelDispatcher
 from ..control_plane.memory import MemoryAndLivelockPlane
 from ._json_utils import extract_first_json_object
 
-_DEFAULT_CONCURRENCY = 4
+_DEFAULT_CONCURRENCY = 3
 _DEFAULT_DPI = 150
-_ESCALATE_DPI = 220
-_MAX_PRO_ESCALATIONS = 6
+_ESCALATE_DPI = 200
+_MAX_PRO_ESCALATIONS = 8
+_MAX_BATCH_PAGES = 36
 
 
 def _parse_json_dict(text: str) -> dict[str, Any]:
@@ -85,21 +87,57 @@ async def run_batch_inspect_documents(
     if not clean_paths:
         return {"ok": False, "error": "No paths provided.", "documents": []}
 
-    # Step 1: Expand PDFs into page PNGs and keep image paths as-is.
+    # Hard CONVERGE guard: never start a new heavy batch OCR sweep with <160s remaining.
+    if governor.remaining_sec() < 160.0:
+        return {
+            "ok": False,
+            "error": (
+                f"BATCH_OCR_TIME_CAP ({governor.remaining_sec():.0f}s left): Do NOT start new batch OCR sweeps late in the trial. "
+                "Use already-extracted `/tmp/work/ocr_index.json` + `pdftotext` and finish `/tmp/work/solver.py` + `submit_action_plan` now."
+            ),
+            "documents": [],
+        }
+
+    # Load any existing /tmp/work/ocr_index.json so repeated batch calls merge & deduplicate instead of overwriting.
+    existing_docs: dict[tuple[str, int], dict[str, Any]] = {}
+    try:
+        r_prev = await env.exec("cat /tmp/work/ocr_index.json 2>/dev/null || true", timeout_sec=10)
+        if r_prev.return_code == 0 and (r_prev.stdout or "").strip().startswith("{"):
+            prev_idx = json.loads(r_prev.stdout.strip())
+            for d in prev_idx.get("documents") or []:
+                if isinstance(d, dict) and d.get("ok") and d.get("source"):
+                    existing_docs[(str(d["source"]), int(d.get("page") or 1))] = d
+    except Exception:
+        existing_docs = {}
+
+    # Step 1: Expand PDFs into page PNGs (bounded per-PDF & total pages + wall-clock budget).
+    t_batch_start = time.monotonic()
+    max_batch_sec = min(150.0, max(45.0, governor.remaining_sec() - 200.0))
+    eff_max_pages = min(
+        max(1, int(max_pages_per_pdf)),
+        2 if len(clean_paths) >= 15 else (4 if len(clean_paths) >= 8 else max(1, int(max_pages_per_pdf))),
+    )
     targets: list[dict[str, Any]] = []
+    skipped_overflow: list[str] = []
     for src in clean_paths:
+        if len(targets) >= _MAX_BATCH_PAGES:
+            skipped_overflow.append(src)
+            continue
         if src.lower().endswith(".pdf"):
-            pages = await _render_pdf_pages(env, src, dpi=_DEFAULT_DPI, max_pages=max_pages_per_pdf)
+            rem_slots = max(1, _MAX_BATCH_PAGES - len(targets))
+            pages = await _render_pdf_pages(env, src, dpi=_DEFAULT_DPI, max_pages=min(eff_max_pages, rem_slots))
             if not pages:
                 targets.append({"source": src, "page": 0, "img_path": None, "error": "pdf render failed"})
             else:
                 for pg in pages:
+                    if len(targets) >= _MAX_BATCH_PAGES:
+                        break
                     targets.append({"source": src, "page": int(pg.get("page") or 1), "img_path": str(pg.get("path") or "")})
         else:
             targets.append({"source": src, "page": 1, "img_path": src})
 
     esc_hints = [p.lower() for p in (escalate_patterns or []) if str(p).strip()]
-    sem = asyncio.Semaphore(max(1, min(6, int(concurrency))))
+    sem = asyncio.Semaphore(max(1, min(3, int(concurrency))))
 
     flash_system = (
         "Extract factual structured fields from this document page/image.\n"
@@ -111,10 +149,13 @@ async def run_batch_inspect_documents(
     )
 
     async def _process_one(item: dict[str, Any]) -> dict[str, Any]:
+        prev_rec = existing_docs.get((str(item.get("source", "")), int(item.get("page") or 1)))
+        if prev_rec is not None:
+            return {**item, "ok": True, "tier": str(prev_rec.get("tier") or "v-flash"), "extracted": prev_rec.get("extracted") or {}, "cached": True}
         if item.get("error") or not item.get("img_path"):
             return {**item, "ok": False, "tier": "none", "extracted": {"error": item.get("error", "missing image")}}
-        if governor.remaining_sec() < 35.0:
-            return {**item, "ok": False, "tier": "none", "extracted": {"error": "skipped: low remaining time"}}
+        if governor.remaining_sec() < 120.0 or (time.monotonic() - t_batch_start) > max_batch_sec:
+            return {**item, "ok": False, "tier": "none", "extracted": {"error": "skipped: batch wall-clock cap"}}
         async with sem:
             img_b64 = await _fetch_image_b64(env, item["img_path"])
             if not img_b64:
@@ -161,7 +202,11 @@ async def run_batch_inspect_documents(
     )
 
     for rec in (results if escalate_pro else ()):
-        if escalated_count >= _MAX_PRO_ESCALATIONS or governor.remaining_sec() < 55.0:
+        if (
+            escalated_count >= _MAX_PRO_ESCALATIONS
+            or governor.remaining_sec() < 130.0
+            or (time.monotonic() - t_batch_start) > (max_batch_sec + 30.0)
+        ):
             break
         if not rec.get("ok"):
             continue
@@ -202,7 +247,7 @@ async def run_batch_inspect_documents(
                     },
                 ],
                 reasoning_effort="low",
-                max_tokens=2048,
+                max_tokens=4096,
                 response_format={"type": "json_object"},
                 log_subcall_stage="vision_batch_pro",
                 parent_step_id=parent_step_id,
@@ -214,21 +259,22 @@ async def run_batch_inspect_documents(
         except Exception as exc:
             rec["pro_error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
 
+    merged_map: dict[tuple[str, int], dict[str, Any]] = dict(existing_docs)
+    for r in results:
+        merged_map[(str(r["source"]), int(r.get("page") or 1))] = {
+            "source": r["source"],
+            "page": r["page"],
+            "tier": r["tier"],
+            "ok": r["ok"],
+            "extracted": r["extracted"],
+        }
+    merged_docs = list(merged_map.values())
     index_payload = {
-        "total_sources": len(clean_paths),
-        "total_pages": len(results),
-        "ok_pages": sum(1 for r in results if r.get("ok")),
+        "total_sources": len({d["source"] for d in merged_docs}),
+        "total_pages": len(merged_docs),
+        "ok_pages": sum(1 for d in merged_docs if d.get("ok")),
         "pro_escalated": escalated_count,
-        "documents": [
-            {
-                "source": r["source"],
-                "page": r["page"],
-                "tier": r["tier"],
-                "ok": r["ok"],
-                "extracted": r["extracted"],
-            }
-            for r in results
-        ],
+        "documents": merged_docs,
     }
     await upload_text(env, "/tmp/work/ocr_index.json", json.dumps(index_payload, ensure_ascii=False, indent=2))
 
@@ -247,6 +293,11 @@ async def run_batch_inspect_documents(
         summary_lines.append(f"- {d['source']}#p{d['page']} [{d['tier']}]{meta}: {snippet}")
     if len(index_payload["documents"]) > 24:
         summary_lines.append(f"... ({len(index_payload['documents']) - 24} more pages in /tmp/work/ocr_index.json)")
+    if skipped_overflow:
+        summary_lines.append(
+            f"NOTE: {len(skipped_overflow)} source(s) exceeded the {_MAX_BATCH_PAGES}-page per-call cap "
+            f"(e.g. {skipped_overflow[:5]}); use `pdftotext` for text PDFs or call `inspect_image` on specific files."
+        )
 
     summary_text = "\n".join(summary_lines)
     summary_text = await memory.store_observation(env, summary_text, label="batch_ocr")

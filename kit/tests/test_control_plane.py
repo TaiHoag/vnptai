@@ -56,17 +56,17 @@ def _make_response(content: str = "ok", *, model: str = "v-swift", finish_reason
 class TestBudgetAndGuards(unittest.TestCase):
     def test_budget_defaults_and_metadata_init_from_none(self) -> None:
         gov = BudgetAndTimeGovernor()
-        self.assertEqual(gov.max_tokens_budget, 480_000)
+        self.assertEqual(gov.max_tokens_budget, 1_200_000)
         self.assertTrue(gov.can_call_gui_critic())
         ctx = AgentContext()
         ctx.metadata = None  # Harbor often initializes metadata as None
-        gov.record_usage("v-swift", 340_000, 10_000)
+        gov.record_usage("v-pro", 910_000, 10_000)
         self.assertTrue(gov.token_soft_warn())
         self.assertFalse(gov.token_budget_exceeded())
         gov.sync_context(ctx)
         self.assertIsInstance(ctx.metadata, dict)
         self.assertIn("vnpt_telemetry", ctx.metadata)
-        self.assertEqual(ctx.n_input_tokens, 340_000)
+        self.assertEqual(ctx.n_input_tokens, 910_000)
 
     def test_output_guard_no_false_positive_on_print(self) -> None:
         code = "print('Expected destination: /app/output/report.csv')\nopen('/tmp/work/staged_output/report.csv', 'w').write('ok')\n"
@@ -178,21 +178,20 @@ class TestDispatcherAndTrajectory(unittest.IsolatedAsyncioTestCase):
         )
         msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}]
 
-        # v-pro + reasoning_effort="low": must respect 2560 (NOT inflate to 8192!) and floor at 2048.
+        # v6.0 accuracy-first max_tokens floors: low>=12288, medium>=16384, xhigh>=20480.
         kw_low_2560, eff_low, _ = d.build_request_kwargs(tier="v-pro", messages=msgs, reasoning_effort="low", max_tokens=2560)
         self.assertEqual(eff_low, "low")
-        self.assertEqual(kw_low_2560["max_tokens"], 2560)
+        self.assertEqual(kw_low_2560["max_tokens"], 12288)
 
         kw_low_small, _, _ = d.build_request_kwargs(tier="v-pro", messages=msgs, reasoning_effort="low", max_tokens=1024)
-        self.assertEqual(kw_low_small["max_tokens"], 2048)
+        self.assertEqual(kw_low_small["max_tokens"], 12288)
 
-        # v-pro + medium/xhigh: must still enforce >= 8192 floor and preserve higher caller caps (12288).
         kw_med, _, _ = d.build_request_kwargs(tier="v-pro", messages=msgs, reasoning_effort="medium", max_tokens=2560)
-        self.assertEqual(kw_med["max_tokens"], 8192)
+        self.assertEqual(kw_med["max_tokens"], 16384)
         kw_xhigh, _, _ = d.build_request_kwargs(tier="v-pro", messages=msgs, reasoning_effort="xhigh", max_tokens=4096)
-        self.assertEqual(kw_xhigh["max_tokens"], 8192)
-        kw_med_big, _, _ = d.build_request_kwargs(tier="v-pro", messages=msgs, reasoning_effort="medium", max_tokens=12288)
-        self.assertEqual(kw_med_big["max_tokens"], 12288)
+        self.assertEqual(kw_xhigh["max_tokens"], 20480)
+        kw_med_big, _, _ = d.build_request_kwargs(tier="v-pro", messages=msgs, reasoning_effort="medium", max_tokens=18000)
+        self.assertEqual(kw_med_big["max_tokens"], 18000)
 
         # Non-pro + enable_thinking=True: floor is 4096 (NOT 8192!), preserving 6144.
         kw_sw_think_low, _, th_sw = d.build_request_kwargs(tier="v-swift", messages=msgs, enable_thinking=True, max_tokens=2048)
@@ -307,7 +306,7 @@ class TestMemoryToolsAndRouter(unittest.TestCase):
         self.assertEqual(route.compiler_effort, "medium")
         self.assertIn("http_portal", [c.id for c in cards])
 
-    def test_router_v51_never_escalates_main_loop_to_vpro_and_nudges_policy_solver(self) -> None:
+    def test_router_v6_pro_first_never_uses_vflash_in_main_loop(self) -> None:
         gov = BudgetAndTimeGovernor()
         router = DecisionRouter(governor=gov)
         manifest = EnvManifest(
@@ -317,146 +316,50 @@ class TestMemoryToolsAndRouter(unittest.TestCase):
             input_dirs=["/app/files"],
         )
         route, _ = router.route_initial("Đối chiếu quy chế doanh số", manifest)
-        self.assertTrue(route.needs_upfront_policy)
+        self.assertEqual(route.initial_tier, "v-pro")
+        self.assertTrue(route.has_policy)
+        self.assertTrue(route.require_stage5_critic)
+        self.assertFalse(route.needs_upfront_policy)
 
-        # 1. v5.4.0 capped main-loop v-pro rescue (cap=3, reasoning_effort="low") vs fallback to v-swift at cap.
-        self.assertEqual(MAX_MAIN_LOOP_PRO_RESCUES, 3)
-        self.assertEqual(PRO_RESCUE_MAX_TOKENS, 3072)
+        # Every main-loop state returns v-pro (NEVER v-flash or v-swift!).
         for kwargs, expected in (
-            ({"route": route, "livelock_alert": "STUCK"}, ("v-swift", True, None)),
-            ({"route": route, "consecutive_semantic_errors": 3}, ("v-swift", False, None)),
-            ({"route": route, "consecutive_errors": 4, "pro_rescue_turns": 0}, ("v-pro", False, "low")),
-            ({"route": route, "consecutive_errors": 4, "pro_rescue_turns": 3}, ("v-swift", False, None)),
-            ({"route": route, "livelock_count": 2, "pro_rescue_turns": 0}, ("v-pro", False, "low")),
-            ({"route": route, "livelock_count": 2, "pro_rescue_turns": 3}, ("v-swift", False, None)),
+            ({"route": route, "step_idx": 0}, ("v-pro", False, "medium")),
+            ({"route": route, "step_idx": 5, "commit_mode": "full_commit", "has_pending_mutations": False}, ("v-pro", False, "low")),
+            ({"route": route, "step_idx": 5, "commit_mode": "full_commit", "has_pending_mutations": True}, ("v-pro", False, "medium")),
+            ({"route": route, "livelock_alert": "STUCK"}, ("v-pro", False, "medium")),
+            ({"route": route, "consecutive_errors": 3}, ("v-pro", False, "medium")),
             (
                 {
                     "route": route,
                     "recovery_override": RecoveryDecision(
-                        action="ESCALATE_TIER", target_tier="v-pro", enable_thinking=False, reasoning_effort="low"
+                        action="REPLAN_POLICY", target_tier="v-pro", enable_thinking=False, reasoning_effort="xhigh"
                     ),
-                    "pro_rescue_turns": 0,
                 },
-                ("v-pro", False, "low"),
-            ),
-            (
-                {
-                    "route": route,
-                    "recovery_override": RecoveryDecision(
-                        action="ESCALATE_TIER", target_tier="v-pro", enable_thinking=False, reasoning_effort="low"
-                    ),
-                    "pro_rescue_turns": 3,
-                },
-                ("v-swift", True, None),
+                ("v-pro", False, "xhigh"),
             ),
         ):
             self.assertEqual(router.select_turn_tier(**kwargs), expected, msg=f"Unexpected tier for {kwargs}")
 
-        # 2. decide_gate_recovery on POLICY_SOLVER uses capped v-pro rescue while available, then falls back to v-swift thinking.
-        gate_rec_pro = router.decide_gate_recovery(
+        # Gate retry #1 -> medium, retry #2 -> xhigh.
+        gov.consume_gate_retry()
+        rec1 = router.decide_gate_recovery(
             GateVerdict(verdict="REJECT", failure_layer="POLICY_SOLVER", defect="wrong deduction"),
             manifest=manifest,
             can_retry=True,
             critic_id="c1",
         )
-        self.assertEqual(gate_rec_pro.action, "REPLAN_POLICY")
-        self.assertEqual(gate_rec_pro.target_tier, "v-pro")
-        self.assertFalse(gate_rec_pro.enable_thinking)
-        self.assertEqual(gate_rec_pro.reasoning_effort, "low")
+        self.assertEqual(rec1.target_tier, "v-pro")
+        self.assertEqual(rec1.reasoning_effort, "medium")
 
-        for _ in range(MAX_MAIN_LOOP_PRO_RESCUES):
-            gov.consume_pro_rescue()
-        gate_rec_fb = router.decide_gate_recovery(
-            GateVerdict(verdict="REJECT", failure_layer="POLICY_SOLVER", defect="wrong deduction"),
+        gov.consume_gate_retry()
+        rec2 = router.decide_gate_recovery(
+            GateVerdict(verdict="REJECT", failure_layer="POLICY_SOLVER", defect="still wrong"),
             manifest=manifest,
             can_retry=True,
             critic_id="c2",
         )
-        self.assertEqual(gate_rec_fb.action, "REPLAN_POLICY")
-        self.assertEqual(gate_rec_fb.target_tier, "v-swift")
-        self.assertTrue(gate_rec_fb.enable_thinking)
-        self.assertIsNone(gate_rec_fb.reasoning_effort)
-
-        # 3. decide_loop_recovery after pro rescue cap stays on v-swift with thinking enabled.
-        for _ in range(3):
-            lr = router.decide_loop_recovery(
-                phase="NORMAL",
-                livelock_alert="REPEAT",
-                consecutive_errors=3,
-                consecutive_semantic_errors=2,
-                commit_unlocked=False,
-                step_idx=5,
-                max_steps=60,
-                manifest=manifest,
-                route=route,
-                solver_compiled=False,
-            )
-            self.assertIsNotNone(lr)
-            assert lr is not None
-            self.assertEqual(lr.target_tier, "v-swift")
-            self.assertTrue(lr.enable_thinking)
-            self.assertIsNone(lr.reasoning_effort)
-            if lr.action == "ESCALATE_TIER":
-                gov.consume_loop_escalation()
-
-        # 4. Proactive compile_policy_solver nudge starts at min(8, extract_turn_budget) every 4 turns (8, 12, 16, 20, ...).
-        for step in (7, 9, 11, 13, 15):
-            self.assertIsNone(
-                router.decide_loop_recovery(
-                    phase="NORMAL",
-                    livelock_alert=None,
-                    consecutive_errors=0,
-                    consecutive_semantic_errors=0,
-                    commit_unlocked=False,
-                    step_idx=step,
-                    max_steps=60,
-                    manifest=manifest,
-                    route=route,
-                    solver_compiled=False,
-                ),
-                msg=f"Should not nudge at step_idx={step}",
-            )
-        for step in (8, 12, 16, 20):
-            nudge = router.decide_loop_recovery(
-                phase="NORMAL",
-                livelock_alert=None,
-                consecutive_errors=0,
-                consecutive_semantic_errors=0,
-                commit_unlocked=False,
-                step_idx=step,
-                max_steps=60,
-                manifest=manifest,
-                route=route,
-                solver_compiled=False,
-            )
-            self.assertIsNotNone(nudge, msg=f"Expected nudge at step_idx={step}")
-            assert nudge is not None
-            self.assertEqual(nudge.action, "CONTINUE")
-            self.assertIn("compile_policy_solver", nudge.notice)
-            self.assertIn("/tmp/work/extracted/", nudge.notice)
-            if step >= route.extract_turn_budget:
-                self.assertIn(f"[extract_turn_budget={route.extract_turn_budget} exceeded]", nudge.notice)
-
-        # Suppressed when solver_compiled=True, commit_unlocked=True, or manifest.is_gui=True.
-        self.assertIsNone(
-            router.decide_loop_recovery(
-                phase="NORMAL", livelock_alert=None, consecutive_errors=0, consecutive_semantic_errors=0,
-                commit_unlocked=False, step_idx=8, max_steps=60, manifest=manifest, route=route, solver_compiled=True,
-            )
-        )
-        self.assertIsNone(
-            router.decide_loop_recovery(
-                phase="NORMAL", livelock_alert=None, consecutive_errors=0, consecutive_semantic_errors=0,
-                commit_unlocked=True, step_idx=8, max_steps=60, manifest=manifest, route=route, solver_compiled=False,
-            )
-        )
-        gui_manifest = EnvManifest(topology="GUI_HTTP")
-        self.assertIsNone(
-            router.decide_loop_recovery(
-                phase="NORMAL", livelock_alert=None, consecutive_errors=0, consecutive_semantic_errors=0,
-                commit_unlocked=False, step_idx=8, max_steps=60, manifest=gui_manifest, route=route, solver_compiled=False,
-            )
-        )
+        self.assertEqual(rec2.target_tier, "v-pro")
+        self.assertEqual(rec2.reasoning_effort, "xhigh")
 
     def test_context_builder_portal_map_and_turn_latency_discipline(self) -> None:
         pmap = [
@@ -475,8 +378,8 @@ class TestMemoryToolsAndRouter(unittest.TestCase):
         ]
         manifest = EnvManifest(topology="BIZ_HTTP", hosts=["shop.local"], portal_map=pmap)
         block = format_manifest_block("Check shop orders", manifest)
-        self.assertIn("### PRE-FETCHED PORTAL MAP (/tmp/work/portal_map.json)", block)
-        self.assertIn("do NOT waste turns on `mkdir -p`, `cat /app/.session`, or re-fetching root pages", block)
+        self.assertIn("PRE-FETCHED PORTAL MAP", block)
+        self.assertIn("do NOT waste turns on `mkdir -p`", block)
         self.assertIn("saved_html: /tmp/work/extracted/portal_0.html", block)
         self.assertIn("VNPT Shop Admin", block)
         self.assertIn("http://shop.local:8080/orders", block)
@@ -503,18 +406,14 @@ class TestMemoryToolsAndRouter(unittest.TestCase):
         empty_block = format_manifest_block("Simple CLI", EnvManifest(topology="CLI_DATA"))
         self.assertNotIn("PRE-FETCHED PORTAL MAP", empty_block)
 
-        # System prompt and run_shell tool include zero-chatter + 2-Step Inspect-DOM-Then-Batch + patch_file.
-        sys_prompt = build_system_prompt([], manifest, route=RouteDecision(topology="BIZ_HTTP", needs_upfront_policy=True))
-        self.assertIn("Turn-Latency Discipline", sys_prompt)
-        self.assertIn("2-Step Inspect-DOM-Then-Batch", sys_prompt)
-        self.assertIn("Emit tool calls directly with zero narrative prose before tool calls.", sys_prompt)
-        self.assertIn("patch_file", sys_prompt)
-        self.assertIn("compile_policy_solver", sys_prompt)
-        run_shell_desc = [t["function"]["description"] for t in build_base_tools(False) if t["function"]["name"] == "run_shell"][0]
-        self.assertLessEqual(len(run_shell_desc), 320)
-        self.assertIn("Batch multi-URL/file reads into one Python script", run_shell_desc)
-        self.assertIn("patch_file", run_shell_desc)
-        self.assertIn("commit_mode", run_shell_desc)
+        # System prompt includes v6 unified solver + transactional commit guidance and no split-brain compiler.
+        sys_prompt = build_system_prompt([], manifest, route=RouteDecision(topology="BIZ_HTTP"))
+        self.assertIn("/tmp/work/solver.py", sys_prompt)
+        self.assertIn("submit_action_plan", sys_prompt)
+        self.assertNotIn("compile_policy_solver", sys_prompt)
+        tool_names = [t["function"]["name"] for t in build_base_tools(False)]
+        self.assertIn("summarize_large_doc", tool_names)
+        self.assertNotIn("compile_policy_solver", tool_names)
 
         # v5.3 portal_map renders saved_json and attachments.
         pmap_v53 = [
@@ -529,59 +428,21 @@ class TestMemoryToolsAndRouter(unittest.TestCase):
         self.assertIn("attachments:", sec_v53)
         self.assertIn("http://shop.local:8080/files/policy.pdf", sec_v53)
 
-    def test_router_v52_needs_upfront_policy_only_with_policy_docs(self) -> None:
+    def test_router_v6_policy_audit_selection(self) -> None:
         gov = BudgetAndTimeGovernor()
         router = DecisionRouter(governor=gov)
 
-        # 1. Policy-free EXCEL_CALC (like d2: xlsx/csv only, no PDF/DOCX/policy_docs) -> needs_upfront_policy=False.
         m_excel = EnvManifest(
             topology="CLI_DATA",
             input_dirs=["/app/files"],
-            input_files=[
-                {"path": "/app/files/bang_luong.xlsx", "name": "bang_luong.xlsx", "ext": ".xlsx", "size": 12000},
-                {"path": "/app/files/cham_cong.csv", "name": "cham_cong.csv", "ext": ".csv", "size": 4000},
-            ],
+            input_files=[{"path": "/app/files/bang_luong.xlsx", "name": "bang_luong.xlsx", "ext": ".xlsx", "size": 12000}],
             xlsx_docs=[{"path": "/app/files/bang_luong.xlsx", "sheets": ["Sheet1"]}],
             policy_docs=[],
         )
         r_excel, _ = router.route_initial("Điền bảng tính Excel và xuất file xlsx kết quả", m_excel)
         self.assertEqual(r_excel.task_type, "EXCEL_CALC")
-        self.assertFalse(r_excel.needs_upfront_policy)
+        self.assertTrue(r_excel.require_stage5_critic)
 
-        # 2. Policy-free XML-only task (no PDF/DOCX/policy_docs) -> needs_upfront_policy=False.
-        m_xml = EnvManifest(
-            topology="CLI_DATA",
-            input_dirs=["/app/files"],
-            input_files=[{"path": "/app/files/hd_01.xml", "name": "hd_01.xml", "ext": ".xml", "size": 3000}],
-            policy_docs=[],
-        )
-        r_xml, _ = router.route_initial("Tổng hợp dữ liệu hóa đơn XML", m_xml)
-        self.assertFalse(r_xml.needs_upfront_policy)
-
-        # 3. Policy-free BIZ_HTTP task -> needs_upfront_policy=False.
-        m_biz_nopol = EnvManifest(
-            topology="BIZ_HTTP",
-            hosts=["shop.local"],
-            input_dirs=["/app/files"],
-            input_files=[],
-            policy_docs=[],
-        )
-        r_biz_nopol, _ = router.route_initial("Export all orders from http://shop.local:8080/orders", m_biz_nopol)
-        self.assertFalse(r_biz_nopol.needs_upfront_policy)
-
-        # 4. v5.4.0: pure local MEDIUM CLI .pdf/.docx without HTTP/XLSX/HARD -> needs_upfront_policy=False.
-        for ext, fname in ((".pdf", "quy_che.pdf"), (".docx", "thong_bao.docx")):
-            m_doc = EnvManifest(
-                topology="CLI_DATA",
-                input_dirs=["/app/files"],
-                input_files=[{"path": f"/app/files/{fname}", "name": fname, "ext": ext, "size": 8000}],
-                policy_docs=[],
-            )
-            r_doc, _ = router.route_initial("Compute net totals", m_doc)
-            self.assertEqual(r_doc.difficulty, "MEDIUM")
-            self.assertFalse(r_doc.needs_upfront_policy, msg=f"Expected needs_upfront_policy=False for local MEDIUM CLI {ext}")
-
-        # 5. Non-GUI task with policy docs + (BIZ_HTTP OR XLSX OR HARD) -> needs_upfront_policy=True.
         m_pol_http = EnvManifest(
             topology="BIZ_HTTP",
             hosts=["shop.local"],
@@ -589,39 +450,12 @@ class TestMemoryToolsAndRouter(unittest.TestCase):
             policy_docs=[{"path": "/app/files/policy.txt", "text": "rules"}],
         )
         r_pol_http, _ = router.route_initial("Apply policy", m_pol_http)
-        self.assertTrue(r_pol_http.needs_upfront_policy)
+        self.assertTrue(r_pol_http.has_policy)
+        self.assertTrue(r_pol_http.require_stage5_critic)
 
-        m_pol_xlsx = EnvManifest(
-            topology="CLI_DATA",
-            input_dirs=["/app/files"],
-            input_files=[
-                {"path": "/app/files/policy.pdf", "name": "policy.pdf", "ext": ".pdf", "size": 5000},
-                {"path": "/app/files/table.xlsx", "name": "table.xlsx", "ext": ".xlsx", "size": 9000},
-            ],
-            xlsx_docs=[{"path": "/app/files/table.xlsx", "sheets": ["Sheet1"]}],
-        )
-        r_pol_xlsx, _ = router.route_initial("Apply policy to workbook", m_pol_xlsx)
-        self.assertTrue(r_pol_xlsx.needs_upfront_policy)
-
-        m_pol_hard = EnvManifest(
-            topology="CLI_DATA",
-            input_dirs=["/app/files"],
-            policy_docs=[
-                {"path": "/app/files/policy1.pdf", "text": "rules"},
-                {"path": "/app/files/policy2.pdf", "text": "addendum"},
-            ],
-        )
-        r_pol_hard, _ = router.route_initial("Apply policy", m_pol_hard)
-        self.assertEqual(r_pol_hard.difficulty, "HARD")
-        self.assertTrue(r_pol_hard.needs_upfront_policy)
-
-        # 6. GUI task never sets needs_upfront_policy=True even when policy_docs exist.
-        m_gui = EnvManifest(
-            topology="GUI_HTTP",
-            policy_docs=[{"path": "/app/files/quy_che.pdf", "text": "rules"}],
-        )
+        m_gui = EnvManifest(topology="GUI_HTTP", policy_docs=[{"path": "/app/files/quy_che.pdf", "text": "rules"}])
         r_gui, _ = router.route_initial("Approve items on GUI", m_gui)
-        self.assertFalse(r_gui.needs_upfront_policy)
+        self.assertFalse(r_gui.require_stage5_critic)
 
     def test_v53_memory_strips_reasoning_collapses_run_shell_and_detects_cache_livelock_and_batch_nudge(self) -> None:
         mem = MemoryAndLivelockPlane(window_turns=14)
@@ -673,20 +507,14 @@ class TestMemoryToolsAndRouter(unittest.TestCase):
         self.assertEqual(len(assistant_msgs), 7)
         for am in assistant_msgs:
             self.assertNotIn("reasoning_content", am)
-        # Turn 0 is >= 6 turns old (full_wf_cutoff = 7 - 6 = 1): >3000c collapsed, <=3000c preserved.
+        # Turn 0 is aged (full_wf_cutoff = 7 - 2 = 5): >2000c collapsed; latest turns preserved.
         aged_long = json.loads(assistant_msgs[0]["tool_calls"][0]["function"]["arguments"])
         self.assertIn("[collapsed aged run_shell", aged_long["command"])
-        aged_mid = json.loads(assistant_msgs[0]["tool_calls"][1]["function"]["arguments"])
-        self.assertEqual(aged_mid["command"], mid_cmd)
-        # Turn 1 is within RECENT_FULL_WF_TURNS=6: >3000c preserved.
-        recent_long = json.loads(assistant_msgs[1]["tool_calls"][0]["function"]["arguments"])
-        self.assertEqual(recent_long["command"], long_cmd)
         recent_args = json.loads(assistant_msgs[-1]["tool_calls"][0]["function"]["arguments"])
         self.assertEqual(recent_args["command"], "ls /tmp/work/6")
 
-        # v5.3.1 load_bookmark tool description reflects <= 7K cap.
         bm_desc = [t["function"]["description"] for t in build_base_tools(False) if t["function"]["name"] == "load_bookmark"][0]
-        self.assertIn("7K", bm_desc)
+        self.assertIn("6K", bm_desc)
 
         # Consecutive identical-mutation LIVELOCK ALERT (e.g., repeated `cp` loop) without blocking distinct mutations.
         mem_mut = MemoryAndLivelockPlane()
@@ -762,7 +590,7 @@ class TestMemoryToolsAndRouter(unittest.TestCase):
         router = DecisionRouter(governor=gov)
         route = RouteDecision(topology="BIZ_HTTP", difficulty="MEDIUM")
         tier, thinking, effort = router.select_turn_tier(route=route, livelock_alert=alerts[2])
-        self.assertEqual((tier, thinking, effort), ("v-swift", False, None))
+        self.assertEqual((tier, thinking, effort), ("v-pro", False, "medium"))
         lr = router.decide_loop_recovery(
             phase="NORMAL",
             livelock_alert=alerts[2],
@@ -816,36 +644,33 @@ class TestMemoryToolsAndRouter(unittest.TestCase):
             )
         )
 
-    def test_v53_router_vflash_offload_on_full_commit_and_easy_triage(self) -> None:
+    def test_v6_router_never_offloads_full_commit_to_vflash(self) -> None:
         gov = BudgetAndTimeGovernor()
         router = DecisionRouter(governor=gov)
-        cli_route = RouteDecision(topology="CLI_DATA", difficulty="MEDIUM", allow_flash_triage=True)
-        gui_route = RouteDecision(topology="GUI_HTTP", difficulty="HARD", allow_flash_triage=False)
-        easy_route = RouteDecision(topology="CLI_DATA", difficulty="EASY", allow_flash_triage=True)
+        cli_route = RouteDecision(topology="CLI_DATA", difficulty="MEDIUM")
+        gui_route = RouteDecision(topology="GUI_HTTP", difficulty="HARD")
+        easy_route = RouteDecision(topology="CLI_DATA", difficulty="EASY", default_effort="low")
 
-        # Non-GUI full_commit with no pending mutations -> v-flash offload.
+        # Non-GUI full_commit with no pending mutations -> v-pro low (NEVER v-flash!).
         self.assertEqual(
             router.select_turn_tier(route=cli_route, step_idx=5, commit_mode="full_commit", has_pending_mutations=False),
-            ("v-flash", False, None),
+            ("v-pro", False, "low"),
         )
-        # Non-GUI full_commit WITH pending mutations -> stays v-swift.
         self.assertEqual(
             router.select_turn_tier(route=cli_route, step_idx=5, commit_mode="full_commit", has_pending_mutations=True),
-            ("v-swift", False, None),
+            ("v-pro", False, "medium"),
         )
-        # GUI full_commit -> stays v-swift.
         self.assertEqual(
             router.select_turn_tier(route=gui_route, step_idx=5, commit_mode="full_commit", has_pending_mutations=False),
-            ("v-swift", False, None),
+            ("v-pro", False, "medium"),
         )
-        # Step 0 EASY task triage -> v-flash; MEDIUM non-heavy-scan -> v-swift.
         self.assertEqual(
             router.select_turn_tier(route=easy_route, step_idx=0, commit_mode="readonly"),
-            ("v-flash", False, None),
+            ("v-pro", False, "medium"),
         )
         self.assertEqual(
-            router.select_turn_tier(route=cli_route, step_idx=0, commit_mode="readonly"),
-            ("v-swift", False, None),
+            router.select_turn_tier(route=easy_route, step_idx=2, commit_mode="readonly"),
+            ("v-pro", False, "low"),
         )
 
     def test_v540_memory_dedup_and_read_cache_expire_after_recent_window(self) -> None:
@@ -864,20 +689,21 @@ class TestMemoryToolsAndRouter(unittest.TestCase):
         self.assertIsNotNone(mem.lookup_read_cache("run_shell", "cat /app/files/a.txt", current_turn=4))
         self.assertIsNone(mem.lookup_read_cache("run_shell", "cat /app/files/a.txt", current_turn=9))
 
-    def test_v540_budget_530s_finalize_pro_rescue_cap_and_xlsx_xml_hack_guard(self) -> None:
+    def test_v6_budget_540s_finalize_xhigh_cap_and_xlsx_xml_hack_guard(self) -> None:
         now = [0.0]
         gov = BudgetAndTimeGovernor(timeout_sec=600.0, clock=lambda: now[0])
-        now[0] = 529.0
+        now[0] = 539.0
         self.assertEqual(gov.phase(), "CONVERGE")
-        now[0] = 530.0
+        now[0] = 540.0
         self.assertEqual(gov.phase(), "FINALIZE")
 
-        self.assertEqual(gov.max_main_loop_pro_rescues, 3)
-        for i in range(3):
-            self.assertTrue(gov.can_pro_rescue(), msg=f"Should allow rescue #{i + 1}")
-            gov.consume_pro_rescue()
-        self.assertFalse(gov.can_pro_rescue())
-        self.assertEqual(gov.status_dict()["pro_rescue_turns"], "3/3")
+        now[0] = 100.0
+        self.assertEqual(gov.max_xhigh_escalations, 2)
+        for i in range(2):
+            self.assertTrue(gov.can_escalate_xhigh(), msg=f"Should allow xhigh #{i + 1}")
+            gov.consume_xhigh_escalation()
+        self.assertFalse(gov.can_escalate_xhigh())
+        self.assertEqual(gov.status_dict()["xhigh_escalations"], "2/2")
 
         # check_manual_xlsx_xml_hack blocks manual zipfile + XML writes on .xlsx while allowing xlsx-patch.
         bad_xlsx_hack = (

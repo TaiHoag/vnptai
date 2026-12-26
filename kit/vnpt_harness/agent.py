@@ -1,8 +1,8 @@
-"""VNPTTrack2Agent (v5.4): General, read-only guarded, ATIF-v1.8 compliant multi-modal harness."""
+"""VNPTTrack2Agent (v6.0): Unified Pro-First, Idempotent-Commit, ATIF-v1.8 Multi-Modal Harness."""
 
 from __future__ import annotations
 
-import inspect
+import asyncio
 import json
 import os
 import posixpath
@@ -32,7 +32,6 @@ from .control_plane.dispatcher import (
     ModelDispatcher,
     ServiceUnavailableError,
 )
-from .control_plane import guards as _guards
 from .control_plane.guards import (
     CommitMode,
     READONLY_BLOCK_RE,
@@ -40,27 +39,23 @@ from .control_plane.guards import (
     check_file_patch,
     check_file_write,
     check_manual_xlsx_xml_hack,
-    check_python_writes_to_prefix,
     check_shell_command,
+    extract_expected_output_paths,
+    instruction_is_read_only,
 )
 from .control_plane.memory import (
     MemoryAndLivelockPlane,
     estimate_prompt_tokens,
     truncate_newest_turn,
 )
-from .control_plane.router import (
-    DecisionRouter,
-    MAX_MAIN_LOOP_PRO_RESCUES,
-    PRO_RESCUE_MAX_TOKENS,
-    RecoveryDecision,
-    RouteDecision,
-)
+from .control_plane.router import DecisionRouter, RecoveryDecision, RouteDecision
 from .control_plane.tools import (
     build_base_tools,
     estimate_prompt_chars,
     suppress_binary_stdout,
 )
 from .control_plane.trajectory import TrajectoryLogger
+from .stages._json_utils import extract_last_json_object
 from .stages.gui_engine import GUIEngine
 from .stages.post_audit import (
     promote_staged_outputs_if_needed,
@@ -69,7 +64,6 @@ from .stages.post_audit import (
     verify_post_commit_readback,
 )
 from .stages.prober import EnvManifest, run_prober
-from .stages.solver_compiler import PolicySolverCompiler
 from .stages.verifier_gate import PreCommitGate, hash_staged_dir
 from .stages.vision_batch import run_batch_inspect_documents
 
@@ -91,23 +85,6 @@ _NON_CACHEABLE_CMD_RE = re.compile(
 
 _MAX_OVERFLOW_RETRIES_PER_TURN = 2
 
-_STAGED_SHELL_WRITE_RE = re.compile(
-    r"("
-    r">>?\s*['\"]?/tmp/work/(?:staged_output/[^\s;|&'\"]+|[^\s;|&'\"]*policy_solver[^\s;|&'\"]*\.py)"
-    r"|\btee\b[^|;&\n]*/tmp/work/(?:staged_output/[^\s;|&'\"]+|[^\s;|&'\"]*policy_solver[^\s;|&'\"]*\.py)"
-    r"|\b(?:cp|mv|install|rsync)\b[^|;&\n]+\s+['\"]?/tmp/work/staged_output(?:/|['\"\s]|$)"
-    r")",
-    flags=re.I,
-)
-
-_STAGE4_SOLVER_REDIRECT_MSG = (
-    "REDIRECT (STAGE 4 POLICY SOLVER): On policy-governed tasks, staged deliverable generation under "
-    "`/tmp/work/staged_output/` (or writing `*policy_solver*.py`) must run through "
-    "`compile_policy_solver(task_summary=..., extracted_data_paths=[...])` first so `v-pro` enforces "
-    "all policy rules and overrides. Finish saving raw structured JSON under `/tmp/work/extracted/`, "
-    "then call `compile_policy_solver`."
-)
-
 _ZERO_PROCESSED_RE = re.compile(
     r"("
     r"\bcorrections\s+applied\s*:\s*0\b"
@@ -128,42 +105,6 @@ def _is_cacheable_readonly_cmd(cmd: str) -> bool:
     return bool(stripped and not _NON_CACHEABLE_CMD_RE.search(stripped))
 
 
-def _is_staged_output_solver_write(path: str, content: str) -> bool:
-    fn = getattr(_guards, "is_staged_output_solver_write", None)
-    if callable(fn):
-        return bool(fn(path, content))
-    norm = posixpath.normpath((path or "").strip())
-    if norm == "/tmp/work/staged_output" or norm.startswith("/tmp/work/staged_output/"):
-        return True
-    base = posixpath.basename(norm).lower()
-    if base.endswith(".py") and "policy_solver" in base:
-        return True
-    if base.endswith(".py") and "/tmp/work/staged_output" in (content or ""):
-        hit = check_python_writes_to_prefix(content, "/tmp/work/staged_output")
-        if hit and not any(tok in hit for tok in ("mkdir", "makedirs")):
-            return True
-    return False
-
-
-def _is_staged_output_shell_write(cmd: str) -> bool:
-    s = (cmd or "").strip()
-    if not s:
-        return False
-    if _STAGED_SHELL_WRITE_RE.search(s):
-        return True
-    if "/tmp/work/staged_output" in s and re.search(r"\bpython3?\s+-c\b", s):
-        try:
-            tokens = shlex.split(s)
-            for i, tok in enumerate(tokens[:-2]):
-                if posixpath.basename(tok) in ("python", "python3") and tokens[i + 1] == "-c":
-                    hit = check_python_writes_to_prefix(tokens[i + 2], "/tmp/work/staged_output")
-                    if hit and not any(tok_m in hit for tok_m in ("mkdir", "makedirs")):
-                        return True
-        except ValueError:
-            pass
-    return False
-
-
 class VNPTAgentOptions(AgentOptions):
     """User-facing Harbor options for VNPTTrack2Agent."""
 
@@ -175,7 +116,7 @@ class VNPTAgentOptions(AgentOptions):
 
 @dataclass
 class _LoopState:
-    """Mutable per-trial loop state."""
+    """Mutable per-trial loop state (v6.0)."""
 
     instruction: str
     manifest: EnvManifest
@@ -183,19 +124,19 @@ class _LoopState:
     input_write_re: re.Pattern[str]
     case_verify_checks: list[str]
     commit_mode: CommitMode = "readonly"
+    gate_approved: bool = False
     finished_by_agent: bool = False
     finalize_grace_used: bool = False
+    finalize_grace_turns: int = 0
     approved_external_mutations: list[dict[str, Any]] = field(default_factory=list)
     approved_outputs: list[Any] = field(default_factory=list)
+    approved_readback_urls: list[str] = field(default_factory=list)
     mutation_batch_ran: bool = False
     single_mutation_calls: int = 0
-    finish_mutation_warned: bool = False
+    finish_warned: bool = False
     active_recovery: RecoveryDecision | None = None
     recovery_turns_left: int = 0
-    next_compiler_effort: str | None = None
-    solver_compiled: bool = False
-    stage4_redirected: bool = False
-    last_solver_path: str = "/tmp/work/policy_solver.py"
+    last_solver_path: str = "/tmp/work/solver.py"
     last_solver_output: str = ""
     rejected_staged_hashes: dict[str, str] = field(default_factory=dict)
     step_idx: int = 0
@@ -225,7 +166,7 @@ class _ToolOutcome:
 
 
 class VNPTTrack2Agent(BaseAgent):
-    """VNPT Track 2 Harness v5.4."""
+    """VNPT Track 2 Harness v6.0 — Unified Pro-First + Deterministic Commit Boundary."""
 
     MODEL_CONNECTION = ModelConnectionSpec(
         base_url_destination_names={"default": None},
@@ -267,7 +208,7 @@ class VNPTTrack2Agent(BaseAgent):
     async def _export_debug_artifacts(self, env: BaseEnvironment) -> None:
         debug_dir = self.logs_dir / "debug"
         debug_dir.mkdir(parents=True, exist_ok=True)
-        for name in ("manifest.json", "action_plan.json", "state.json", "ocr_index.json"):
+        for name in ("manifest.json", "action_plan.json", "commit_ledger.json", "state.json", "ocr_index.json"):
             data = await download_text_or_bytes(env, f"/tmp/work/{name}", max_bytes=256_000)
             if data:
                 (debug_dir / name).write_text(str(data), encoding="utf-8")
@@ -295,7 +236,7 @@ class VNPTTrack2Agent(BaseAgent):
         if path.lower().endswith(".pdf"):
             cmd = (
                 f"python3 /tmp/work/extract.py pdf-pages {shlex.quote(path)} "
-                f"--dpi 180 --pages {pnum}-{pnum}"
+                f"--dpi 200 --pages {pnum}-{pnum}"
             )
             r_pdf = await env.exec(cmd, timeout_sec=35)
             if r_pdf.return_code != 0 or not r_pdf.stdout:
@@ -307,6 +248,21 @@ class VNPTTrack2Agent(BaseAgent):
         else:
             img_path = path
 
+        # Support optional 1:1 image crop using ImageMagick `convert` if box='x1,y1,x2,y2' is supplied.
+        if box and "," in box:
+            parts = [p.strip() for p in box.strip("[]() ").split(",")]
+            if len(parts) == 4 and all(p.isdigit() for p in parts):
+                x1, y1, x2, y2 = (int(p) for p in parts)
+                if x2 > x1 and y2 > y1:
+                    crop_dst = f"/tmp/work/ocr_pages/crop_{x1}_{y1}_{x2}_{y2}.png"
+                    cw, ch = x2 - x1, y2 - y1
+                    r_crp = await env.exec(
+                        f"convert {shlex.quote(img_path)} -crop {cw}x{ch}+{x1}+{y1} +repage {shlex.quote(crop_dst)}",
+                        timeout_sec=15,
+                    )
+                    if r_crp.return_code == 0:
+                        img_path = crop_dst
+
         r_img = await env.exec(f"python3 /tmp/work/extract.py image {shlex.quote(img_path)}", timeout_sec=20)
         if r_img.return_code != 0 or not r_img.stdout:
             return f"ERROR: Could not read image {img_path}", "img-err"
@@ -315,33 +271,65 @@ class VNPTTrack2Agent(BaseAgent):
         if not img_b64:
             return f"ERROR: Empty base64 image for {img_path}", "img-err"
 
-        # If box requested and image is a GUI frame or PNG crop is supported, call gui_driver crop when available.
-        tier = "v-pro" if use_pro else ("v-flash" if not box and "handwrit" not in question.lower() else "v-swift")
-        res = await dispatcher.complete(
-            tier=tier,
-            messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "You are a precise visual document analyst. Read visible text, numbers, dates, stamps, signatures, "
-                        "strikethroughs, and checkmarks literally. Report uncertainty explicitly. "
-                        "Return concise structured extraction (exact numbers, dates, stamps, totals in compact bullets or JSON)."
-                    ),
-                },
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{img_b64}"}},
-                        {"type": "text", "text": f"File: {path} (page={page}, box={box or 'full'})\nQuestion: {question}"},
-                    ],
-                },
-            ],
-            reasoning_effort="low" if tier == "v-pro" else None,
-            max_tokens=2048 if tier == "v-pro" else 1024,
-            log_subcall_stage="vision_inspect",
-            parent_step_id=parent_step_id,
-            parent_tool_call_id=parent_tool_call_id,
+        tier = "v-pro" if use_pro else "v-swift"
+        q_low = (question or "").lower()
+        needs_deep_vision = bool(box) or any(
+            k in q_low for k in ("handwrit", "viết tay", "stamp", "dấu", "chữ ký", "signature", "gạch", "strikethrough", "tích", "chéo", "verify", "kiểm tra lại")
         )
+        vis_effort = ("medium" if needs_deep_vision else "low") if tier == "v-pro" else None
+        vis_messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You are a precision visual document analyst. Read visible text, digits, written-in-words amounts, "
+                    "dates, red stamps/seals, signatures, strikethroughs, and ✓/✗ checkmarks literally. "
+                    "Verify arithmetic if line items and totals appear. Report uncertainty explicitly. "
+                    "Return concise structured extraction (exact numbers, dates, stamps, totals in compact JSON or bullets)."
+                ),
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{img_b64}"}},
+                    {"type": "text", "text": f"File: {path} (page={page}, box={box or 'full'})\nQuestion: {question}"},
+                ],
+            },
+        ]
+        try:
+            res = await dispatcher.complete(
+                tier=tier,
+                messages=vis_messages,
+                reasoning_effort=vis_effort,
+                max_tokens=8192 if vis_effort == "medium" else (4096 if tier == "v-pro" else 1536),
+                log_subcall_stage="vision_inspect",
+                parent_step_id=parent_step_id,
+                parent_tool_call_id=parent_tool_call_id,
+            )
+        except openai.BadRequestError as exc:
+            err_msg = str(exc)
+            if tier == "v-pro":
+                try:
+                    res = await dispatcher.complete(
+                        tier="v-swift",
+                        messages=vis_messages,
+                        reasoning_effort=None,
+                        max_tokens=2048,
+                        log_subcall_stage="vision_inspect_fallback",
+                        parent_step_id=parent_step_id,
+                        parent_tool_call_id=parent_tool_call_id,
+                    )
+                except Exception as exc2:
+                    return (
+                        f"ERROR: Vision API rejected image ({err_msg[:180]}; fallback={str(exc2)[:120]}). "
+                        "Use text extraction (`pdftotext` / `/tmp/work/extracted/`) or inspect a cropped region instead.",
+                        "vision-blocked",
+                    )
+            else:
+                return (
+                    f"ERROR: Vision API rejected image ({err_msg[:200]}). "
+                    "Use text extraction (`pdftotext` / `/tmp/work/extracted/`) or inspect a cropped region instead.",
+                    "vision-blocked",
+                )
         raw_stem = posixpath.splitext(posixpath.basename(path.strip().replace("\\", "/")))[0]
         safe_stem = re.sub(r"[^A-Za-z0-9_-]+", "_", raw_stem).strip("_")[:60] or "image"
         saved_path = f"/tmp/work/extracted/vision_{safe_stem}_p{pnum}.txt"
@@ -355,6 +343,42 @@ class VNPTTrack2Agent(BaseAgent):
         memory.store_vision_cache(cache_key, out)
         return out, res.response_id
 
+    async def _run_summarize_large_doc(
+        self,
+        *,
+        env: BaseEnvironment,
+        dispatcher: ModelDispatcher,
+        path: str,
+        question: str,
+        parent_step_id: int | None = None,
+        parent_tool_call_id: str | None = None,
+    ) -> _ToolOutcome:
+        """Read-only 128K `v-flash` extractor for oversized single files (>35K chars)."""
+        text = await download_text_or_bytes(env, path.strip(), max_bytes=220_000)
+        if not text:
+            return _ToolOutcome(obs=f"ERROR: Could not read file or file is empty: {path}", had_error=True)
+        res = await dispatcher.complete(
+            tier="v-flash",
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a literal, lossless document extractor. Extract ONLY exact factual records, clauses, "
+                        "dates, IDs, and numbers requested by the user from the attached file. Never invent or approximate."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": f"File: {path}\nExtraction goal: {question}\n\n---\n{str(text)[:200_000]}",
+                },
+            ],
+            max_tokens=4096,
+            log_subcall_stage="flash_large_doc",
+            parent_step_id=parent_step_id,
+            parent_tool_call_id=parent_tool_call_id,
+        )
+        return _ToolOutcome(obs=f"[{res.model} resp={res.response_id}]\n{res.content}", exit_code=0)
+
     async def _exec_shell_tool(
         self,
         *,
@@ -363,6 +387,7 @@ class VNPTTrack2Agent(BaseAgent):
         governor: BudgetAndTimeGovernor,
         ls: _LoopState,
         cmd: str,
+        timeout_sec: int = 90,
     ) -> _ToolOutcome:
         guard_err = check_shell_command(
             cmd,
@@ -379,19 +404,6 @@ class VNPTTrack2Agent(BaseAgent):
             governor.guard_block_count += 1
             return _ToolOutcome(obs=xlsx_hack_err, had_error=True, guard_blocked=True)
 
-        if (
-            ls.commit_mode == "readonly"
-            and ls.route.needs_upfront_policy
-            and not ls.solver_compiled
-            and not ls.stage4_redirected
-            and not ls.manifest.is_gui
-            and not ls.finalize_grace_used
-            and _is_staged_output_shell_write(cmd)
-        ):
-            ls.stage4_redirected = True
-            governor.guard_block_count += 1
-            return _ToolOutcome(obs=_STAGE4_SOLVER_REDIRECT_MSG, had_error=True, guard_blocked=True)
-
         cacheable = (ls.commit_mode == "readonly") and _is_cacheable_readonly_cmd(cmd)
         if cacheable:
             cached = memory.lookup_read_cache("run_shell", cmd.strip(), current_turn=ls.step_idx)
@@ -402,50 +414,42 @@ class VNPTTrack2Agent(BaseAgent):
                 return _ToolOutcome(obs=obs_text, exit_code=0)
 
         t0 = time.monotonic()
-        er = await exec_safe(env, cmd, timeout_sec=60)
+        eff_to = max(10, min(180, int(timeout_sec or 90)))
+        er = await exec_safe(env, cmd, timeout_sec=eff_to)
         governor.total_tool_ms += int((time.monotonic() - t0) * 1000)
 
         clean_stdout = suppress_binary_stdout(er.stdout or "")
         clean_stderr = suppress_binary_stdout(er.stderr or "")
-        raw_out = (
-            f"EXIT={er.return_code}\n"
-            f"STDOUT:\n{clean_stdout}\n"
-            f"STDERR:\n{clean_stderr}"
-        )
+        raw_out = f"EXIT={er.return_code}\nSTDOUT:\n{clean_stdout}\nSTDERR:\n{clean_stderr}"
 
-        # Record solver path & output whenever a /tmp/work/*.py script or read-only python3 deliverable command runs,
-        # so Stage 5 Critic always sees real code and stdout even when compile_policy_solver wasn't called.
+        # Track the most recent user Python solver script & stdout for Stage 2 Policy Auditor.
         m_work_py = re.search(r"\bpython3?\s+(/tmp/work/[^\s;|&'\"]+\.py)\b", cmd)
         ran_user_work_py = bool(
             m_work_py
-            and not m_work_py.group(1).endswith(("/extract.py", "/probe.py", "/audit.py", "/gui_driver.py", "/_bootstrap.py"))
+            and not m_work_py.group(1).endswith(
+                ("/extract.py", "/probe.py", "/audit.py", "/gui_driver.py", "/commit_exec.py", "/_bootstrap.py")
+            )
         )
         if ls.commit_mode == "readonly":
             if ran_user_work_py and m_work_py is not None:
                 sp = m_work_py.group(1)
                 if er.return_code == 0 or not ls.last_solver_output:
                     ls.last_solver_path = sp
-                    ls.last_solver_output = raw_out[:6000]
+                    ls.last_solver_output = raw_out[:8000]
             elif re.search(r"\bpython3?\b", cmd):
                 stdout_low = clean_stdout.lower()
-                mentions_deliverable = (
-                    ("staged_output" in cmd and bool(re.search(r"\bpython3?\s+-c\b", cmd)))
-                    or "staged_output" in stdout_low
-                    or "answer.json" in stdout_low
-                    or "result" in stdout_low
-                )
-                if mentions_deliverable and (er.return_code == 0 or not ls.last_solver_output):
-                    ls.last_solver_output = raw_out[:6000]
+                if any(tok in stdout_low or tok in cmd for tok in ("staged_output", "answer.json", "result")):
+                    if er.return_code == 0 or not ls.last_solver_output:
+                        ls.last_solver_output = raw_out[:8000]
 
         semantic_zero_warn = False
         if ran_user_work_py and er.return_code == 0 and _ZERO_PROCESSED_RE.search(clean_stdout):
             semantic_zero_warn = True
             raw_out = (
                 f"{raw_out}\n"
-                "[SEMANTIC WARNING: script exited 0 but reported 0 processed items — verify input file schema/paths before proceeding]"
+                "[SEMANTIC WARNING: script exited 0 but reported 0 processed items — verify input schemas/paths before proceeding]"
             )
 
-        # Accurate external mutation tracking (never false-marks file-copy python scripts!).
         if ls.commit_mode == "full_commit" and er.return_code == 0 and READONLY_BLOCK_RE.search(cmd):
             memory.invalidate_read_cache(None, input_dirs=ls.manifest.input_dirs)
             if re.search(r"\bpython3\b|\bfor\b", cmd):
@@ -512,20 +516,10 @@ class VNPTTrack2Agent(BaseAgent):
                 if xlsx_hack_err is not None:
                     governor.guard_block_count += 1
                     return _ToolOutcome(obs=xlsx_hack_err, had_error=True, guard_blocked=True)
-            if (
-                ls.commit_mode == "readonly"
-                and ls.route.needs_upfront_policy
-                and not ls.solver_compiled
-                and not ls.stage4_redirected
-                and not ls.manifest.is_gui
-                and not ls.finalize_grace_used
-                and _is_staged_output_solver_write(target_p, content)
-            ):
-                ls.stage4_redirected = True
-                governor.guard_block_count += 1
-                return _ToolOutcome(obs=_STAGE4_SOLVER_REDIRECT_MSG, had_error=True, guard_blocked=True)
             await upload_text(env, target_p, content)
             memory.invalidate_read_cache(target_p, input_dirs=ls.manifest.input_dirs)
+            if target_p.endswith(".py") and target_p.startswith("/tmp/work/") and "commit" not in posixpath.basename(target_p).lower():
+                ls.last_solver_path = target_p
             return _ToolOutcome(obs=f"Wrote {len(content.encode('utf-8'))} bytes to {target_p}", is_mutation=True, exit_code=0)
 
         old_s = str(args.get("old_str", ""))
@@ -570,51 +564,6 @@ class VNPTTrack2Agent(BaseAgent):
             exit_code=er.return_code,
         )
 
-    async def _exec_compile_tool(
-        self,
-        *,
-        env: BaseEnvironment,
-        compiler: PolicySolverCompiler,
-        governor: BudgetAndTimeGovernor,
-        memory: MemoryAndLivelockPlane,
-        ls: _LoopState,
-        args: dict[str, Any],
-    ) -> _ToolOutcome:
-        t0 = time.monotonic()
-        tpath = str(args.get("target_script_path") or "/tmp/work/policy_solver.py")
-        try:
-            script_p, run_out, rc, resp_id = await compiler.compile_policy_solver(
-                env=env,
-                instruction=ls.instruction,
-                task_summary=str(args.get("task_summary", "")),
-                extracted_data_paths=list(args.get("extracted_data_paths") or []),
-                data_sample=str(args.get("data_sample", "")),
-                target_script_path=tpath,
-                input_dirs=ls.manifest.input_dirs,
-                input_write_re=ls.input_write_re,
-                case_verify_checks=ls.case_verify_checks,
-                compiler_effort=ls.next_compiler_effort or ls.route.compiler_effort,
-                capabilities=ls.manifest.capabilities,
-                parent_step_id=ls.current_parent_step_id,
-                parent_tool_call_id=ls.current_tool_call_id,
-            )
-        except ContextOverflowError as exc:
-            script_p, run_out, rc, resp_id = (
-                tpath,
-                f"ERROR: Context overflow during compile_policy_solver ({str(exc)[:200]}). Reduce data_sample/paths.",
-                1,
-                "overflow",
-            )
-        governor.record_stage_latency("policy_compile", time.monotonic() - t0)
-        memory.invalidate_read_cache(None, input_dirs=ls.manifest.input_dirs)
-        ls.last_solver_path = script_p
-        ls.last_solver_output = run_out
-        ls.next_compiler_effort = None
-        if resp_id != "preflight-error":
-            ls.solver_compiled = True
-        obs = await memory.store_observation(env, f"[v-pro compiled={script_p}, resp={resp_id}]\n{run_out}", label="policy_compile")
-        return _ToolOutcome(obs=obs, is_mutation=True, had_error=(rc != 0), had_semantic_error=(rc != 0), exit_code=rc)
-
     async def _exec_submit_plan_tool(
         self,
         *,
@@ -626,14 +575,17 @@ class VNPTTrack2Agent(BaseAgent):
         ls: _LoopState,
         args: dict[str, Any],
     ) -> _ToolOutcome:
-        if ls.commit_mode == "full_commit":
+        if ls.gate_approved and not ls.pending_mutations():
             return _ToolOutcome(
-                obs="ERROR: Stage 5 already APPROVED (full_commit). Execute remaining approved mutations and call finish_task.",
-                had_error=True,
+                obs="Stage 2 already APPROVED and committed. Verify readback if needed and call `finish_task`.",
+                had_error=False,
+                exit_code=0,
             )
         plan = {
             "outputs": args.get("outputs", []),
             "external_mutations": args.get("external_mutations", []),
+            "commit_script": str(args.get("commit_script") or "").strip(),
+            "policy_checklist": args.get("policy_checklist", []),
             "processed_item_ids": args.get("processed_item_ids", []),
             "verification_summary": str(args.get("verification_summary", "")),
             "solver_path": str(args.get("solver_path") or ls.last_solver_path),
@@ -651,27 +603,65 @@ class VNPTTrack2Agent(BaseAgent):
             is_biz_http=(ls.manifest.topology == "BIZ_HTTP"),
             solver_output=ls.last_solver_output,
             require_critic=ls.route.require_stage5_critic,
+            input_dirs=ls.manifest.input_dirs,
             parent_step_id=ls.current_parent_step_id,
             parent_tool_call_id=ls.current_tool_call_id,
         )
         governor.record_stage_latency("gate", time.monotonic() - t0)
+
         if verdict.verdict == "APPROVE":
-            ls.commit_mode = "full_commit"
+            ls.gate_approved = True
             ls.approved_external_mutations = list(plan.get("external_mutations") or [])
             ls.approved_outputs = list(plan.get("outputs") or [])
+            ls.approved_readback_urls = list(plan.get("readback_urls") or [])
             ls.rejected_staged_hashes.clear()
+
+            # Stage 3: Transactional, idempotent commit execution via /tmp/work/commit_exec.py!
+            t_exec = time.monotonic()
+            er = await exec_safe(env, "python3 /tmp/work/commit_exec.py execute --plan /tmp/work/action_plan.json", timeout_sec=150)
+            governor.record_stage_latency("commit_exec", time.monotonic() - t_exec)
+            exec_data = extract_last_json_object(er.stdout or "") or {}
+
+            has_executable_muts = any(
+                isinstance(m, dict) and str(m.get("url") or m.get("endpoint") or "").strip().startswith(("http://", "https://"))
+                for m in ls.approved_external_mutations
+            )
+            has_script = bool(plan.get("commit_script"))
+            has_descriptive_only_muts = bool(ls.approved_external_mutations) and not has_executable_muts and not has_script
+
+            if er.return_code == 0 and exec_data.get("ok") and not has_descriptive_only_muts:
+                # Commit succeeded cleanly -> AUTO-RELOCK commit_mode to readonly so duplicate sends are IMPOSSIBLE!
+                ls.mutation_batch_ran = True
+                ls.commit_mode = "readonly"
+                memory.invalidate_read_cache(None, input_dirs=ls.manifest.input_dirs)
+                return _ToolOutcome(
+                    obs=(
+                        f"PRE-COMMIT GATE: APPROVE (critic={critic_id}).\n"
+                        f"STAGE 3 TRANSACTIONAL COMMIT SUCCEEDED (commit_mode auto-relocked to readonly; DO NOT re-send mutations):\n"
+                        f"{json.dumps(exec_data, ensure_ascii=False)[:3000]}\n"
+                        "Verify mutated state via GET if applicable, then call `finish_task`."
+                    ),
+                    is_mutation=True,
+                    exit_code=0,
+                )
+
+            # Fallback: if descriptive-only mutations or commit_exec hit a partial error, unlock `full_commit` for `v-pro`.
+            ls.commit_mode = "full_commit"
             ls.mutation_batch_ran = False
             ls.single_mutation_calls = 0
             return _ToolOutcome(
                 obs=(
-                    f"STAGE 5 GATE: APPROVE (critic={critic_id}). commit_mode=full_commit unlocked. "
-                    "Promote staged deliverables to /app/output/, execute approved external_mutations once in a single script, then call finish_task."
+                    f"PRE-COMMIT GATE: APPROVE (critic={critic_id}). commit_mode=full_commit unlocked.\n"
+                    f"commit_exec report (rc={er.return_code}): {json.dumps(exec_data, ensure_ascii=False)[:2500] or (er.stderr or er.stdout or '')[:1000]}\n"
+                    "Inspect which items already committed in `/tmp/work/commit_ledger.json`, complete ONLY remaining un-executed "
+                    "deliverables/mutations once, verify via GET, then call `finish_task`."
                 ),
                 is_mutation=True,
-                exit_code=0,
+                had_error=(er.return_code != 0),
+                exit_code=er.return_code,
             )
 
-        # Snapshot current staged deliverable hashes so Stage 6 refuses stale auto-promotion if unfixed.
+        # REJECTED: snapshot staged hashes so stale outputs are never promoted.
         rejected_snap = getattr(gate, "last_staged_hashes", None) or {}
         if not rejected_snap:
             rejected_snap = await hash_staged_dir(env)
@@ -684,21 +674,24 @@ class VNPTTrack2Agent(BaseAgent):
         rec = router.decide_gate_recovery(verdict, manifest=ls.manifest, can_retry=can_retry, critic_id=critic_id)
         governor.record_decision(
             "gate_recovery",
-            {"action": rec.action, "target_tier": rec.target_tier, "failure_layer": verdict.failure_layer, "critic": critic_id},
+            {
+                "action": rec.action,
+                "target_tier": rec.target_tier,
+                "effort": rec.reasoning_effort,
+                "failure_layer": verdict.failure_layer,
+                "critic": critic_id,
+            },
         )
         if can_retry:
             ls.active_recovery = rec
-            ls.recovery_turns_left = 1 if rec.target_tier == "v-pro" else (2 if rec.action == "REPLAN_POLICY" else 1)
-            if ls.commit_mode == "readonly" and rec.action == "REPLAN_POLICY":
-                ls.next_compiler_effort = "low"
-            obs = rec.notice or f"STAGE 5 GATE: REJECT ({verdict.failure_layer}, critic={critic_id}): {verdict.defect}"
+            ls.recovery_turns_left = 2 if rec.action in ("REPLAN_POLICY", "RE_EXTRACT") else 1
+            obs = rec.notice or f"PRE-COMMIT GATE: REJECT ({verdict.failure_layer}, critic={critic_id}): {verdict.defect}"
         else:
-            # Stage 2 safety rule: on gate retry exhaustion, enter safe_output_only (NEVER full_commit!).
             ls.commit_mode = "safe_output_only"
             obs = (
-                f"STAGE 5 GATE EXHAUSTED (critic={critic_id}). Defect: {verdict.defect}. "
-                "Entering commit_mode=safe_output_only: you may write verified /app/output/ files ONLY; "
-                "outbound HTTP/POST/mail mutations remain BLOCKED. Summarize honestly and call finish_task."
+                f"PRE-COMMIT GATE EXHAUSTED (critic={critic_id}). Defect: {verdict.defect}. "
+                "Entering commit_mode=safe_output_only: you may write ONLY verified `/app/output/` files; "
+                "outbound HTTP/POST/mail mutations remain BLOCKED. Summarize honestly and call `finish_task`."
             )
         return _ToolOutcome(
             obs=obs,
@@ -724,7 +717,7 @@ class VNPTTrack2Agent(BaseAgent):
             data = await gui_engine.capture(env)
             governor.record_stage_latency("gui", time.monotonic() - t0)
             b64 = data.pop("annotated_b64", None)
-            frame = (f"GUI frame {data.get('frame_id', '')} (hash={data.get('screen_hash', '')}).", b64) if b64 else None
+            frame = (f"GUI frame {data.get('frame_id', '')} ({data.get('width')}x{data.get('height')}, hash={data.get('screen_hash', '')}).", b64) if b64 else None
             return _ToolOutcome(obs=json.dumps(data, ensure_ascii=False), screen_hash=data.get("screen_hash"), gui_frame=frame)
 
         if fn_name == "gui_crop_zoom":
@@ -734,31 +727,52 @@ class VNPTTrack2Agent(BaseAgent):
             crop_b64 = crp.get("crop_b64")
             if not crop_b64:
                 return _ToolOutcome(obs=json.dumps(crp, ensure_ascii=False), had_error=True)
-            cache_key = (f"gui_crop:{gui_engine.last_screen_hash}", 1, box.strip(), bool(args.get("use_pro", False)), str(args.get("question", "")).strip())
+            use_pro = bool(args.get("use_pro", True))
+            cache_key = (f"gui_crop:{gui_engine.last_screen_hash}", 1, box.strip(), use_pro, str(args.get("question", "")).strip())
             cached = memory.lookup_vision_cache(cache_key)
             if cached is not None:
                 governor.record_stage_latency("gui", time.monotonic() - t0)
                 return _ToolOutcome(obs=cached)
-            tier = "v-pro" if args.get("use_pro") else "v-swift"
-            res = await dispatcher.complete(
-                tier=tier,
-                messages=[
-                    {"role": "system", "content": "Inspect the 1:1 GUI crop accurately (digits, stamps, checkmarks, labels)."},
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{crop_b64}"}},
-                            {"type": "text", "text": str(args.get("question", "Describe details in this crop."))},
-                        ],
-                    },
-                ],
-                reasoning_effort="low" if tier == "v-pro" else None,
-                max_tokens=2048,
-                log_subcall_stage="gui_crop_zoom",
-                parent_step_id=ls.current_parent_step_id,
-                parent_tool_call_id=ls.current_tool_call_id,
-            )
-            out = f"[{res.model} resp={res.response_id}]\n{res.content}"
+            tier = "v-pro" if use_pro else "v-swift"
+            crop_msgs = [
+                {"role": "system", "content": "Inspect the 1:1 GUI crop accurately (digits, dates, stamps, signatures, checkmarks, button coordinates from absolute ruler)."},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{crop_b64}"}},
+                        {"type": "text", "text": str(args.get("question", "Describe details and exact control coordinates in this crop."))},
+                    ],
+                },
+            ]
+            try:
+                res = await dispatcher.complete(
+                    tier=tier,
+                    messages=crop_msgs,
+                    reasoning_effort="medium" if tier == "v-pro" else None,
+                    max_tokens=4096 if tier == "v-pro" else 1536,
+                    log_subcall_stage="gui_crop_zoom",
+                    parent_step_id=ls.current_parent_step_id,
+                    parent_tool_call_id=ls.current_tool_call_id,
+                )
+            except openai.BadRequestError as exc:
+                if tier == "v-pro":
+                    try:
+                        res = await dispatcher.complete(
+                            tier="v-swift",
+                            messages=crop_msgs,
+                            reasoning_effort=None,
+                            max_tokens=1536,
+                            log_subcall_stage="gui_crop_zoom_fallback",
+                            parent_step_id=ls.current_parent_step_id,
+                            parent_tool_call_id=ls.current_tool_call_id,
+                        )
+                    except Exception as exc2:
+                        governor.record_stage_latency("gui", time.monotonic() - t0)
+                        return _ToolOutcome(obs=f"ERROR: gui_crop_zoom blocked ({str(exc)[:160]}; fallback={str(exc2)[:100]})", had_error=True)
+                else:
+                    governor.record_stage_latency("gui", time.monotonic() - t0)
+                    return _ToolOutcome(obs=f"ERROR: gui_crop_zoom blocked ({str(exc)[:180]})", had_error=True)
+            out = f"[{res.model} resp={res.response_id} box={box}]\n{res.content}"
             memory.store_vision_cache(cache_key, out)
             governor.record_stage_latency("gui", time.monotonic() - t0)
             return _ToolOutcome(obs=out)
@@ -787,6 +801,8 @@ class VNPTTrack2Agent(BaseAgent):
 
         t0 = time.monotonic()
         item_id_arg = str(args.get("item_id", ""))
+        raw_x = args.get("x")
+        raw_y = args.get("y")
         res_commit, gv, critic_id = await gui_engine.act_commit(
             env=env,
             instruction=ls.instruction,
@@ -797,6 +813,8 @@ class VNPTTrack2Agent(BaseAgent):
             reason_code=args.get("reason_code"),
             crop_box=args.get("crop_box"),
             box_id=args.get("box_id"),
+            x=int(raw_x) if raw_x is not None else None,
+            y=int(raw_y) if raw_y is not None else None,
             extra_ops_after_click=args.get("extra_ops_after_click"),
             parent_step_id=ls.current_parent_step_id,
             parent_tool_call_id=ls.current_tool_call_id,
@@ -816,6 +834,67 @@ class VNPTTrack2Agent(BaseAgent):
             screen_hash=res_commit.get("screen_hash"),
             gui_frame=frame,
         )
+
+    async def _check_finish_allowed(
+        self,
+        *,
+        env: BaseEnvironment,
+        memory: MemoryAndLivelockPlane,
+        governor: BudgetAndTimeGovernor,
+        ls: _LoopState,
+    ) -> str | None:
+        """Hard completion gate preventing premature exits (e.g., 0 GUI clicks or pending mutations)."""
+        if ls.finish_warned or governor.remaining_sec() < 35.0 or ls.finalize_grace_used:
+            return None
+
+        if ls.manifest.is_gui:
+            committed = [k for k, v in (memory.state.get("items_status") or {}).items() if v == "COMMITTED"]
+            scope_map = memory.state.get("gui_scope_manifest") or {}
+            pending_in_scope = [
+                str(k)
+                for k, v in scope_map.items()
+                if isinstance(v, dict)
+                and v.get("in_scope") is True
+                and str(v.get("status", "")).upper() not in ("COMMITTED", "COMMITTED_VERIFIED", "DONE")
+                and str(k) not in committed
+            ]
+            if pending_in_scope:
+                ls.finish_warned = True
+                return (
+                    f"BLOCKED (GUI COMPLETION GATE): In-scope item(s) still PENDING: {pending_in_scope}. "
+                    "Execute `gui_act_commit` on every pending in-scope item and confirm on-screen change before calling `finish_task`."
+                )
+            if not committed and not instruction_is_read_only(ls.instruction):
+                ls.finish_warned = True
+                return (
+                    "BLOCKED (GUI COMPLETION GATE): Zero `gui_act_commit` actions have succeeded on this interactive GUI task. "
+                    "You MUST click the in-app Approve/Reject/Save/Submit controls on screen and confirm visual change before calling `finish_task`."
+                )
+            return None
+
+        if ls.pending_mutations():
+            ls.finish_warned = True
+            return (
+                f"BLOCKED: Approved action_plan still has unexecuted external_mutations "
+                f"(single_calls={ls.single_mutation_calls}, batch_ran={ls.mutation_batch_ran}). "
+                "Check `/tmp/work/commit_ledger.json`, finish ONLY remaining mutations once, then call `finish_task`."
+            )
+
+        if ls.manifest.requires_output_files and not ls.gate_approved:
+            try:
+                chk = await env.exec(
+                    "python3 -c \"import pathlib; p=pathlib.Path('/app/output'); print('NONEMPTY' if p.is_dir() and any(p.rglob('*')) else 'EMPTY')\"",
+                    timeout_sec=10,
+                )
+                if "EMPTY" in (chk.stdout or ""):
+                    ls.finish_warned = True
+                    return (
+                        "BLOCKED (OUTPUT GATE): `/app/output/` is empty and `submit_action_plan` has not been approved yet. "
+                        "Stage deliverables in `/tmp/work/staged_output/` and call `submit_action_plan` first."
+                    )
+            except Exception:
+                pass
+        return None
 
     async def run(
         self,
@@ -854,10 +933,9 @@ class VNPTTrack2Agent(BaseAgent):
                 extra={"stage": "tier_warning"},
             )
 
-        memory = MemoryAndLivelockPlane(window_turns=14)
+        memory = MemoryAndLivelockPlane(window_turns=12)
         retriever = CasebankRetriever()
         router = DecisionRouter(governor=governor, retriever=retriever)
-        compiler = PolicySolverCompiler(dispatcher, governor)
         gate = PreCommitGate(dispatcher, governor)
         gui_engine = GUIEngine(dispatcher=dispatcher, governor=governor, memory=memory, gate=gate)
 
@@ -868,11 +946,11 @@ class VNPTTrack2Agent(BaseAgent):
         consecutive_errors = 0
         consecutive_semantic_errors = 0
         overflow_retries_this_turn = 0
+        last_tool_name = ""
         raw_history: list[dict[str, Any]] = []
-        max_steps = 60
+        max_steps = 45
 
         try:
-            # Stage 1/2: Single-bundle Prober + Live Readiness
             _t0 = time.monotonic()
             manifest = await run_prober(environment, instruction)
             memory.is_gui = manifest.is_gui
@@ -880,7 +958,6 @@ class VNPTTrack2Agent(BaseAgent):
             input_write_re = build_input_write_re(manifest.input_dirs)
             await memory.sync_state_to_container(environment)
 
-            # Stage 1B: Deterministic Route + Generalized Casebank Retrieval
             _tr0 = time.monotonic()
             route, case_cards = router.route_initial(instruction, manifest)
             governor.record_stage_latency("decision_route", time.monotonic() - _tr0)
@@ -906,16 +983,15 @@ class VNPTTrack2Agent(BaseAgent):
             system_prompt = build_system_prompt(case_cards, manifest, route=route)
             pinned_task_block = format_manifest_block(instruction, manifest)
 
-            # Static tool definitions from Step 1 (never mutated mid-run!).
             static_tools = build_base_tools(manifest.is_gui)
             trajectory.tool_definitions = static_tools
 
             trajectory.add_message_step(
                 source="system",
                 message=(
-                    f"Stage 1 Probe & Route: topology={manifest.topology}, readiness_ok={manifest.readiness_ok}, "
-                    f"task_type={route.task_type}, difficulty={route.difficulty}, input_dirs={manifest.input_dirs}, "
-                    f"inputs={manifest.input_hash_count}, scanned_pdfs={len(manifest.scanned_pdfs)}, "
+                    f"Stage 0 Probe & Route (v6 Pro-First): topology={manifest.topology}, readiness_ok={manifest.readiness_ok}, "
+                    f"task_type={route.task_type}, difficulty={route.difficulty}, default_effort={route.default_effort}, "
+                    f"input_dirs={manifest.input_dirs}, inputs={manifest.input_hash_count}, scanned_pdfs={len(manifest.scanned_pdfs)}, "
                     f"requires_output_files={manifest.requires_output_files}, case_cards={[c.id for c in case_cards]}"
                     + (f", probe_error={manifest.probe_error}" if manifest.probe_error else "")
                 ),
@@ -930,7 +1006,7 @@ class VNPTTrack2Agent(BaseAgent):
 
             while True:
                 pending_mutations = ls.pending_mutations()
-                step_cap = max_steps + 6 if (ls.commit_unlocked and pending_mutations and governor.remaining_sec() > 25.0) else max_steps
+                step_cap = max_steps + 5 if (ls.commit_unlocked and pending_mutations and governor.remaining_sec() > 25.0) else max_steps
                 if ls.step_idx >= step_cap:
                     governor.termination_reason = "max_steps"
                     break
@@ -939,42 +1015,41 @@ class VNPTTrack2Agent(BaseAgent):
                 active_livelock_count = governor.livelock_count if hard_livelock_turn else 0
 
                 phase = governor.phase()
-                # 1-turn FINALIZE grace on wall-clock FINALIZE/EMERGENCY_FLUSH or token budget exhaustion.
                 force_finalize_signal = phase in ("FINALIZE", "EMERGENCY_FLUSH") or governor.token_budget_exceeded()
                 if force_finalize_signal:
                     governor.record_wall_clock_event(
                         "FINALIZE_SIGNAL",
                         f"phase={phase}, tokens={governor.total_tokens()}/{governor.max_tokens_budget}",
                     )
-                    if ls.finalize_grace_used:
-                        governor.termination_reason = f"{phase}_after_grace"
-                        break
+                    max_grace = 0 if (phase == "EMERGENCY_FLUSH" or governor.token_budget_exceeded() or governor.remaining_sec() < 25.0) else 3
+                    if ls.finalize_grace_turns >= max_grace:
+                        if ls.finalize_grace_used or max_grace == 0:
+                            governor.termination_reason = f"{phase}_after_grace"
+                            break
                     ls.finalize_grace_used = True
+                    ls.finalize_grace_turns += 1
                     if ls.commit_mode == "readonly" and manifest.requires_output_files:
                         ls.commit_mode = "safe_output_only"
                     pending_notice = (
-                        f"FINALIZE GRACE TURN (last turn before Stage 6; commit_mode={ls.commit_mode}): "
-                        "Immediately flush/copy any ready staged deliverables to /app/output/ "
-                        "(outbound HTTP/POST/mail/GUI mutations remain blocked unless full_commit) and call finish_task."
+                        f"FINALIZE WRAP-UP ({ls.finalize_grace_turns}/{max(1, max_grace)}, {governor.remaining_sec():.0f}s left, commit_mode={ls.commit_mode}): "
+                        "DO NOT run exploratory `ls`/`cat` commands! "
+                        "If `/tmp/work/staged_output/` is verified (or mutations need committing) and >=30s remain, call `submit_action_plan` RIGHT NOW; "
+                        "otherwise copy ONLY verified deliverables to `/app/output/` and call `finish_task` IMMEDIATELY."
                     )
                 else:
-                    dlr_params = inspect.signature(router.decide_loop_recovery).parameters
-                    dlr_kwargs: dict[str, Any] = {
-                        "phase": phase,
-                        "livelock_alert": prev_livelock_alert,
-                        "consecutive_errors": consecutive_errors,
-                        "consecutive_semantic_errors": consecutive_semantic_errors,
-                        "commit_unlocked": ls.commit_unlocked,
-                        "step_idx": ls.step_idx,
-                        "max_steps": max_steps,
-                        "manifest": manifest,
-                        "pending_external_mutations": pending_mutations,
-                        "route": route,
-                        "solver_compiled": ls.solver_compiled,
-                    }
-                    if "livelock_count" in dlr_params:
-                        dlr_kwargs["livelock_count"] = active_livelock_count
-                    loop_recovery = router.decide_loop_recovery(**dlr_kwargs)
+                    loop_recovery = router.decide_loop_recovery(
+                        phase=phase,
+                        livelock_alert=prev_livelock_alert,
+                        consecutive_errors=consecutive_errors,
+                        consecutive_semantic_errors=consecutive_semantic_errors,
+                        commit_unlocked=ls.commit_unlocked,
+                        step_idx=ls.step_idx,
+                        max_steps=max_steps,
+                        manifest=manifest,
+                        pending_external_mutations=pending_mutations,
+                        route=route,
+                        livelock_count=active_livelock_count,
+                    )
                     if loop_recovery is not None:
                         if loop_recovery.action == "FORCE_FINALIZE":
                             if not ls.finalize_grace_used:
@@ -986,17 +1061,30 @@ class VNPTTrack2Agent(BaseAgent):
                                 governor.termination_reason = loop_recovery.reason
                                 break
                         else:
-                            if loop_recovery.action == "ESCALATE_TIER":
-                                if loop_recovery.target_tier != "v-pro":
-                                    governor.consume_loop_escalation()
-                                if ls.active_recovery is None:
-                                    ls.active_recovery = loop_recovery
-                                    ls.recovery_turns_left = 1
+                            if loop_recovery.action == "ESCALATE_TIER" and ls.active_recovery is None:
+                                ls.active_recovery = loop_recovery
+                                ls.recovery_turns_left = 1
                             if loop_recovery.notice:
                                 if not pending_notice:
                                     pending_notice = loop_recovery.notice
                                 elif loop_recovery.notice not in pending_notice:
                                     pending_notice = f"{pending_notice}\n\n{loop_recovery.notice}"
+
+                tier, enable_thinking, effort = router.select_turn_tier(
+                    route=route,
+                    step_idx=ls.step_idx,
+                    consecutive_errors=consecutive_errors,
+                    consecutive_semantic_errors=consecutive_semantic_errors,
+                    livelock_alert=prev_livelock_alert,
+                    recovery_override=ls.active_recovery,
+                    commit_mode=ls.commit_mode,
+                    has_pending_mutations=pending_mutations,
+                    livelock_count=active_livelock_count,
+                    last_tool_name=last_tool_name,
+                )
+                if force_finalize_signal:
+                    effort = "low"
+                turn_max_tokens = 20480 if effort == "xhigh" else (16384 if effort == "medium" else 12288)
 
                 messages = memory.build_messages(
                     system_prompt=system_prompt,
@@ -1004,9 +1092,16 @@ class VNPTTrack2Agent(BaseAgent):
                     raw_history=raw_history,
                     extra_notice=pending_notice,
                 )
-                est_tokens = estimate_prompt_tokens(messages, tools=static_tools, max_tokens=6144)
-                if est_tokens >= 24_000 and memory.window_turns > 4:
-                    memory.shrink_window()
+                # Pre-call 64K context guard (prevents HTTP 400 overflow loops proactively!).
+                for _shrink_try in range(4):
+                    est_tokens = estimate_prompt_tokens(messages, tools=static_tools, max_tokens=turn_max_tokens)
+                    if est_tokens <= 54_000:
+                        break
+                    if memory.window_turns > 2:
+                        memory.window_turns = max(2, memory.window_turns - 2)
+                        memory._force_compact = True
+                    else:
+                        truncate_newest_turn(raw_history, max_chars=3500)
                     messages = memory.build_messages(
                         system_prompt=system_prompt,
                         pinned_task_block=pinned_task_block,
@@ -1015,38 +1110,6 @@ class VNPTTrack2Agent(BaseAgent):
                     )
                 approx_chars = estimate_prompt_chars(messages)
                 pending_notice = None
-
-                sel_params = inspect.signature(router.select_turn_tier).parameters
-                tier_kwargs: dict[str, Any] = {
-                    "route": route,
-                    "step_idx": ls.step_idx,
-                    "consecutive_errors": consecutive_errors,
-                    "consecutive_semantic_errors": consecutive_semantic_errors,
-                    "livelock_alert": prev_livelock_alert,
-                    "approx_prompt_chars": approx_chars,
-                    "recovery_override": ls.active_recovery,
-                }
-                if "allow_pro_escalation" in sel_params:
-                    tier_kwargs["allow_pro_escalation"] = router.can_pro_rescue()
-                if "commit_mode" in sel_params:
-                    tier_kwargs["commit_mode"] = ls.commit_mode
-                if "has_pending_mutations" in sel_params:
-                    tier_kwargs["has_pending_mutations"] = pending_mutations
-                elif "pending_external_mutations" in sel_params:
-                    tier_kwargs["pending_external_mutations"] = pending_mutations
-                if "livelock_count" in sel_params:
-                    tier_kwargs["livelock_count"] = active_livelock_count
-                if "pro_rescue_turns" in sel_params:
-                    tier_kwargs["pro_rescue_turns"] = router.pro_rescue_turns
-                if "max_pro_rescues" in sel_params:
-                    tier_kwargs["max_pro_rescues"] = MAX_MAIN_LOOP_PRO_RESCUES
-                tier, enable_thinking, effort = router.select_turn_tier(**tier_kwargs)
-                if tier == "v-pro":
-                    router.consume_pro_rescue()
-                turn_max_tokens = PRO_RESCUE_MAX_TOKENS if tier == "v-pro" else 6144
-                turn_temperature = (
-                    0.35 if (hard_livelock_turn and tier != "v-pro" and not enable_thinking) else None
-                )
                 prev_livelock_alert = None
                 if ls.recovery_turns_left > 1:
                     ls.recovery_turns_left -= 1
@@ -1056,41 +1119,50 @@ class VNPTTrack2Agent(BaseAgent):
 
                 ls.step_idx += 1
                 try:
-                    complete_kwargs: dict[str, Any] = {
-                        "tier": tier,
-                        "messages": messages,
-                        "tools": static_tools,
-                        "require_tool": (tier == "v-flash"),
-                        "enable_thinking": enable_thinking,
-                        "reasoning_effort": effort,
-                        "max_tokens": turn_max_tokens,
-                    }
-                    if turn_temperature is not None:
-                        complete_kwargs["temperature"] = turn_temperature
-                    res = await dispatcher.complete(**complete_kwargs)
+                    res = await dispatcher.complete(
+                        tier=tier,
+                        messages=messages,
+                        tools=static_tools,
+                        require_tool=False,
+                        enable_thinking=enable_thinking,
+                        reasoning_effort=effort,
+                        max_tokens=turn_max_tokens,
+                    )
                     overflow_retries_this_turn = 0
+                except _INFRA_PASSTHROUGH as exc:
+                    # Late in the trial (>=420s elapsed or <120s left), never throw away completed work
+                    # or skip Stage 4 post-audit/promotion by crashing with infra_error.
+                    if governor.elapsed_sec() >= 420.0 or governor.remaining_sec() < 120.0:
+                        governor.termination_reason = "late_trial_timeout_finalize"
+                        trajectory.add_message_step(
+                            source="system",
+                            message=f"LATE_TRIAL_TIMEOUT_FINALIZE ({governor.elapsed_sec():.0f}s): preserving work and proceeding to Stage 4 ({type(exc).__name__}: {str(exc)[:160]}).",
+                            extra={"stage": "late_timeout_finalize"},
+                        )
+                        break
+                    raise
                 except ContextOverflowError as exc:
                     governor.overflow_count += 1
                     overflow_retries_this_turn += 1
-                    new_w = memory.shrink_window()
-                    truncated = truncate_newest_turn(raw_history, max_chars=4000) if overflow_retries_this_turn >= 1 else False
+                    memory.window_turns = max(2, memory.window_turns - 2)
+                    memory._force_compact = True
+                    truncated = truncate_newest_turn(raw_history, max_chars=3000)
                     trajectory.add_message_step(
                         source="system",
-                        message=f"CONTEXT_OVERFLOW retry={overflow_retries_this_turn}/{_MAX_OVERFLOW_RETRIES_PER_TURN}: window={new_w}, truncated_newest={truncated}, err={str(exc)[:180]}",
+                        message=f"CONTEXT_OVERFLOW retry={overflow_retries_this_turn}/{_MAX_OVERFLOW_RETRIES_PER_TURN}: window={memory.window_turns}, truncated={truncated}, err={str(exc)[:180]}",
                         extra={"stage": "context_overflow"},
                     )
                     if overflow_retries_this_turn > _MAX_OVERFLOW_RETRIES_PER_TURN:
                         governor.termination_reason = "context_overflow_breaker"
                         break
-                    pending_notice = f"Context overflow recovered (window={new_w}, truncated_newest={truncated}). Proceed concisely."
+                    pending_notice = f"Context overflow recovered (window={memory.window_turns}). Proceed concisely."
                     consecutive_errors += 1
                     continue
 
                 clean_raw_msg = {k: v for k, v in res.raw_message_dict.items() if k != "reasoning_content"}
                 raw_history.append(clean_raw_msg)
-                stage_label = ls.commit_mode if ls.commit_mode != "readonly" else "extract_plan"
+                stage_label = "post_commit" if ls.gate_approved else (ls.commit_mode if ls.commit_mode != "readonly" else "extract_solve")
 
-                # Two-Phase In-Place Step Flush: write Step N BEFORE tools run!
                 parent_step_id = trajectory.begin_agent_step(
                     message=res.content,
                     model_name=res.model,
@@ -1123,10 +1195,10 @@ class VNPTTrack2Agent(BaseAgent):
                     if ls.finalize_grace_used:
                         governor.termination_reason = "finalize_no_tool"
                         break
-                    if not ls.commit_unlocked and governor.remaining_sec() > 90.0:
+                    if not ls.gate_approved and governor.remaining_sec() > 75.0:
                         pending_notice = (
-                            "No tool called. Continue extracting, call compile_policy_solver / submit_action_plan, "
-                            "deliver outputs (if required), and call finish_task."
+                            "No tool called. Continue solving, submit verified deliverables via `submit_action_plan` "
+                            "(or complete GUI commits), and call `finish_task`."
                         )
                         raw_history.append({"role": "user", "content": pending_notice})
                         continue
@@ -1138,9 +1210,40 @@ class VNPTTrack2Agent(BaseAgent):
                 step_had_semantic_error = False
                 livelock_hit: str | None = None
 
+                # Pre-execute parallel inspect_image batches concurrently (up to 3 in flight)
+                # so multi-receipt / multi-page turns run in ~1x latency instead of Nx sequential latency.
+                inspect_tcs = [
+                    tc for tc in res.tool_calls
+                    if tc.get("name") == "inspect_image" and not tc.get("parse_error")
+                ]
+                if len(inspect_tcs) >= 2:
+                    _vis_sem = asyncio.Semaphore(3)
+
+                    async def _pre_inspect(tc_item: dict[str, Any]) -> None:
+                        a_item = tc_item["arguments"]
+                        async with _vis_sem:
+                            try:
+                                await self._run_inspect_image(
+                                    env=environment,
+                                    dispatcher=dispatcher,
+                                    path=str(a_item.get("path", "")),
+                                    question=str(a_item.get("question", "Describe all visible text, numbers, dates, stamps, and totals.")),
+                                    box=str(a_item.get("box", "")),
+                                    page=int(a_item.get("page", 1)),
+                                    use_pro=bool(a_item.get("use_pro", True)),
+                                    memory=memory,
+                                    parent_step_id=parent_step_id,
+                                    parent_tool_call_id=tc_item["id"],
+                                )
+                            except Exception:
+                                pass
+
+                    await asyncio.gather(*(_pre_inspect(tc_i) for tc_i in inspect_tcs))
+
                 for tc in res.tool_calls:
                     call_id = tc["id"]
                     fn_name = tc["name"]
+                    last_tool_name = fn_name
                     args = tc["arguments"]
                     ls.current_parent_step_id = parent_step_id
                     ls.current_tool_call_id = call_id
@@ -1150,15 +1253,16 @@ class VNPTTrack2Agent(BaseAgent):
                         outcome = _ToolOutcome(obs=f"ERROR: {tc['parse_error']}", had_error=True)
                     elif fn_name == "run_shell":
                         outcome = await self._exec_shell_tool(
-                            env=environment, memory=memory, governor=governor, ls=ls, cmd=str(args.get("command", ""))
+                            env=environment,
+                            memory=memory,
+                            governor=governor,
+                            ls=ls,
+                            cmd=str(args.get("command", "")),
+                            timeout_sec=int(args.get("timeout_sec", 90) or 90),
                         )
                     elif fn_name in ("write_file", "patch_file"):
                         outcome = await self._exec_file_tool(
                             env=environment, memory=memory, governor=governor, ls=ls, fn_name=fn_name, args=args
-                        )
-                    elif fn_name == "compile_policy_solver":
-                        outcome = await self._exec_compile_tool(
-                            env=environment, compiler=compiler, governor=governor, memory=memory, ls=ls, args=args
                         )
                     elif fn_name == "inspect_image":
                         try:
@@ -1169,7 +1273,7 @@ class VNPTTrack2Agent(BaseAgent):
                                 question=str(args.get("question", "")),
                                 box=str(args.get("box", "")),
                                 page=int(args.get("page", 1) or 1),
-                                use_pro=bool(args.get("use_pro", False)),
+                                use_pro=bool(args.get("use_pro", True)),
                                 memory=memory,
                                 parent_step_id=parent_step_id,
                                 parent_tool_call_id=call_id,
@@ -1177,6 +1281,8 @@ class VNPTTrack2Agent(BaseAgent):
                             outcome = _ToolOutcome(obs=vobs)
                         except ContextOverflowError as exc:
                             outcome = _ToolOutcome(obs=f"ERROR: Context overflow in inspect_image ({str(exc)[:180]})", had_error=True)
+                        except Exception as exc:
+                            outcome = _ToolOutcome(obs=f"ERROR: inspect_image failed ({type(exc).__name__}: {str(exc)[:200]})", had_error=True)
                     elif fn_name == "batch_inspect_documents":
                         try:
                             max_pp = int(args.get("max_pages_per_pdf", 8) or 8)
@@ -1193,7 +1299,7 @@ class VNPTTrack2Agent(BaseAgent):
                                 governor=governor,
                                 memory=memory,
                                 paths=list(args.get("paths") or []),
-                                extraction_prompt=str(args.get("question") or args.get("extraction_prompt") or "Extract key fields, dates, IDs, and totals."),
+                                extraction_prompt=str(args.get("question") or args.get("extraction_prompt") or "Extract key fields, dates, IDs, stamps, and totals."),
                                 max_pages_per_pdf=max_pp,
                                 escalate_patterns=args.get("escalate_patterns"),
                                 escalate_pro=bool(args.get("escalate_pro", True)),
@@ -1203,6 +1309,18 @@ class VNPTTrack2Agent(BaseAgent):
                             outcome = _ToolOutcome(obs=str(bres.get("summary") or json.dumps(bres, ensure_ascii=False)), had_error=not bool(bres.get("ok")))
                         except Exception as exc:
                             outcome = _ToolOutcome(obs=f"ERROR: batch_inspect_documents failed: {type(exc).__name__}: {exc}", had_error=True)
+                    elif fn_name == "summarize_large_doc":
+                        try:
+                            outcome = await self._run_summarize_large_doc(
+                                env=environment,
+                                dispatcher=dispatcher,
+                                path=str(args.get("path", "")),
+                                question=str(args.get("question", "")),
+                                parent_step_id=parent_step_id,
+                                parent_tool_call_id=call_id,
+                            )
+                        except Exception as exc:
+                            outcome = _ToolOutcome(obs=f"ERROR: summarize_large_doc failed: {type(exc).__name__}: {exc}", had_error=True)
                     elif fn_name == "load_bookmark":
                         bobs = await memory.load_bookmark(
                             environment,
@@ -1224,21 +1342,27 @@ class VNPTTrack2Agent(BaseAgent):
                             env=environment, dispatcher=dispatcher, gui_engine=gui_engine, governor=governor, memory=memory, ls=ls, fn_name=fn_name, args=args
                         )
                     elif fn_name == "finish_task":
-                        if ls.pending_mutations() and not ls.finish_mutation_warned:
-                            ls.finish_mutation_warned = True
-                            outcome = _ToolOutcome(
-                                obs=(
-                                    f"BLOCKED: Approved action_plan has {len(ls.approved_external_mutations)} external_mutations "
-                                    f"(single_calls={ls.single_mutation_calls}, batch_ran={ls.mutation_batch_ran}). "
-                                    "Execute remaining approved mutations in ONE script via run_shell, then call finish_task."
-                                ),
-                                had_error=True,
-                                guard_blocked=True,
-                            )
+                        block_msg = await self._check_finish_allowed(
+                            env=environment, memory=memory, governor=governor, ls=ls
+                        )
+                        if block_msg is not None:
+                            outcome = _ToolOutcome(obs=block_msg, had_error=True, guard_blocked=True)
                         else:
                             ls.finished_by_agent = True
                             governor.termination_reason = "finish_task"
                             outcome = _ToolOutcome(obs=f"Finishing task. Summary: {args.get('summary', '')}", is_mutation=True, exit_code=0)
+                    elif fn_name == "read_file":
+                        # Graceful alias when v-pro reflexively invokes read_file (avoids a wasted unknown-tool turn).
+                        rpath = str(args.get("path") or args.get("file_path") or "").strip()
+                        if not rpath:
+                            outcome = _ToolOutcome(obs="ERROR: read_file requires 'path' (or use run_shell).", had_error=True)
+                        else:
+                            s_line = max(1, int(args.get("start_line") or 1))
+                            e_line = int(args.get("end_line") or (s_line + 199))
+                            cmd_rf = f"sed -n '{s_line},{e_line}p' {shlex.quote(rpath)}"
+                            outcome = await self._exec_shell_tool(
+                                env=environment, memory=memory, governor=governor, ls=ls, cmd=cmd_rf, timeout_sec=15
+                            )
                     else:
                         outcome = _ToolOutcome(obs=f"ERROR: Unknown tool '{fn_name}'.", had_error=True)
 
@@ -1309,7 +1433,11 @@ class VNPTTrack2Agent(BaseAgent):
                 if ls.finished_by_agent:
                     break
 
-            # Stage 6: Recursive staged promotion + Post-Audit + Read-Back + 1-shot bounded repair
+            # Stage 4: Honest Post-Audit
+            # - Always promote Gate-approved outputs.
+            # - If wall-clock expired BEFORE Gate was ever called (ZERO Gate rejections), safely promote
+            #   expected-path, sanity-verified staged deliverables to an empty /app/output/ (never promotes
+            #   Gate-rejected hashes, scratch files, or sentinel/broken outputs, and never sends HTTP mutations).
             allowed_names = [
                 p
                 for p in (
@@ -1318,25 +1446,39 @@ class VNPTTrack2Agent(BaseAgent):
                 )
                 if p
             ]
+            unrejected_timeout_rescue = (
+                (not ls.gate_approved)
+                and (not ls.rejected_staged_hashes)
+                and (not manifest.is_gui)
+                and manifest.requires_output_files
+            )
+            if unrejected_timeout_rescue and not allowed_names:
+                allowed_names = extract_expected_output_paths(instruction)
             promoted = await promote_staged_outputs_if_needed(
                 environment,
-                allow_auto_promote=(not manifest.is_gui and not ls.approved_external_mutations and manifest.requires_output_files),
+                allow_auto_promote=(
+                    (ls.gate_approved or unrejected_timeout_rescue)
+                    and not manifest.is_gui
+                    and manifest.requires_output_files
+                ),
                 allowed_paths=allowed_names or None,
                 rejected_hashes=ls.rejected_staged_hashes or None,
             )
             if promoted:
                 trajectory.add_message_step(
                     source="system",
-                    message=f"Stage 6 Auto-Promote: copied {len(promoted)} staged file(s) recursively to /app/output/.",
+                    message=f"Stage 4 Promote Approved Outputs: copied {len(promoted)} file(s) to /app/output/.",
                     extra={"stage": "auto_promote", "promoted_count": len(promoted)},
                 )
 
             allow_empty = not manifest.requires_output_files
             _ta = time.monotonic()
-            audit_report = await run_post_audit(environment, allow_empty_output=allow_empty)
-            readback_urls: list[str] = []
-            if ls.approved_outputs or manifest.topology == "BIZ_HTTP":
-                readback_urls = list(manifest.instruction_urls[:4])
+            audit_report = await run_post_audit(
+                environment,
+                allow_empty_output=allow_empty,
+                instruction=instruction,
+            )
+            readback_urls = list(ls.approved_readback_urls or manifest.instruction_urls[:4])
             audit_report = await verify_post_commit_readback(
                 environment,
                 topology=manifest.topology,
@@ -1357,7 +1499,7 @@ class VNPTTrack2Agent(BaseAgent):
                 )
                 trajectory.add_message_step(
                     source="system",
-                    message=f"Stage 6 Bounded Repair: passed={repaired_ok}, note={repair_note}",
+                    message=f"Stage 4 Bounded Repair: passed={repaired_ok}, note={repair_note}",
                     extra={"stage": "post_audit_repair", "passed": repaired_ok},
                 )
             governor.record_stage_latency("post_audit", time.monotonic() - _ta)
@@ -1365,7 +1507,7 @@ class VNPTTrack2Agent(BaseAgent):
             trajectory.add_message_step(
                 source="system",
                 message=(
-                    f"Stage 6 Post-Audit: passed={audit_report.passed}, input_intact={audit_report.input_intact_ok}, "
+                    f"Stage 4 Post-Audit: passed={audit_report.passed}, input_intact={audit_report.input_intact_ok}, "
                     f"readback_ok={audit_report.readback_ok}, issues={audit_report.issues}, outputs={len(audit_report.output_files)}"
                 ),
                 extra={"stage": "post_audit", **audit_report.to_dict()},
@@ -1398,4 +1540,3 @@ class VNPTTrack2Agent(BaseAgent):
             trajectory.extra_final_metrics = governor.status_dict()
             governor.sync_context(context)
             trajectory.flush()
-            await dispatcher.close()

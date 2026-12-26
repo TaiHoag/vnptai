@@ -662,7 +662,12 @@ def _settle_and_capture_bytes(mode: str) -> tuple[bytes, float]:
     return prev, round(SETTLE_INITIAL_SEC + (time.monotonic() - t_start), 3)
 
 
-def do_capture(mode: str, include_b64: bool = True, raw_bytes_override: bytes | None = None) -> dict[str, Any]:
+def do_capture(
+    mode: str,
+    include_b64: bool = True,
+    raw_bytes_override: bytes | None = None,
+    with_som: bool = False,
+) -> dict[str, Any]:
     _ensure_gui_dir()
     meta = _load_meta()
     raw_bytes = raw_bytes_override if raw_bytes_override is not None else _capture_raw_bytes(mode)
@@ -680,10 +685,12 @@ def do_capture(mode: str, include_b64: bool = True, raw_bytes_override: bytes | 
     ui_boxes: list[dict[str, Any]] = []
     if dec is not None:
         w, h, rgb = dec
-        ui_boxes = _detect_ui_boxes_rgb(rgb, w, h)
+        # v6: crisp coordinate ruler only by default (zero label-less neon boxes occluding text).
         _draw_ruler_rgb(rgb, w, h, step=100)
-        if ui_boxes:
-            _draw_som_boxes_rgb(rgb, w, h, ui_boxes)
+        if with_som:
+            ui_boxes = _detect_ui_boxes_rgb(rgb, w, h)
+            if ui_boxes:
+                _draw_som_boxes_rgb(rgb, w, h, ui_boxes)
         ann_bytes = _png_encode_rgb(w, h, rgb)
     else:
         ann_bytes, w, h = raw_bytes, 0, 0
@@ -739,7 +746,7 @@ def do_crop(box_str: str, mark_xy: tuple[int, int] | None = None) -> dict[str, A
         src_off = ((y1 + ry) * w + x1) * 3
         dst_off = ry * cw * 3
         crop_rgb[dst_off : dst_off + cw * 3] = full_rgb[src_off : src_off + cw * 3]
-    step = 50 if max(cw, ch) <= 600 else 100
+    step = 50 if max(cw, ch) <= 700 else 100
     _draw_ruler_rgb(crop_rgb, cw, ch, step=step, x_offset=x1, y_offset=y1)
 
     cached_boxes = list(meta.get("last_ui_boxes") or [])
@@ -750,12 +757,6 @@ def do_crop(box_str: str, mark_xy: tuple[int, int] | None = None) -> dict[str, A
         and b["bbox"][2] > x1 and b["bbox"][0] < x2
         and b["bbox"][3] > y1 and b["bbox"][1] < y2
     ]
-    if intersect_boxes:
-        shifted = [
-            {**b, "bbox": [b["bbox"][0] - x1, b["bbox"][1] - y1, b["bbox"][2] - x1, b["bbox"][3] - y1]}
-            for b in intersect_boxes
-        ]
-        _draw_som_boxes_rgb(crop_rgb, cw, ch, shifted)
     if mark_xy is not None:
         mx, my = mark_xy
         if x1 <= mx < x2 and y1 <= my < y2:
@@ -901,6 +902,8 @@ def _dispatch_http_op(op: dict[str, Any]) -> dict[str, Any]:
     mw = int(meta.get("width") or 1280)
     mh = int(meta.get("height") or 720)
     raw_kind = str(op.get("type") or op.get("action") or op.get("op") or "").strip().lower()
+    if raw_kind in ("screenshot", "observe", "noop"):
+        return {"ok": True, "op": raw_kind}
     try:
         if raw_kind == "type" and op.get("clear_first"):
             _post_http_action({"type": "key", "keys": ["ctrl", "a"]})
@@ -958,18 +961,48 @@ def _dispatch_x11_op(op: dict[str, Any]) -> dict[str, Any]:
     elif kind == "type":
         text = str(op.get("text", ""))
         if op.get("clear_first"):
-            subprocess.check_call(["xdotool", "key", "--clearmodifiers", "ctrl+a", "BackSpace"], env=env, timeout=5)
+            # Universal clear across Tkinter (where Ctrl+A jumps to line start), GTK, Qt, and Chromium:
+            # End + Shift+Home + BackSpace clears Tk Entry, then Ctrl+A + BackSpace clears multiline/web inputs.
+            subprocess.check_call(
+                ["xdotool", "key", "--clearmodifiers", "End", "shift+Home", "BackSpace", "ctrl+a", "BackSpace"],
+                env=env,
+                timeout=5,
+            )
         has_unicode = any(ord(ch) > 127 for ch in text) or ("\n" in text)
         if has_unicode:
             payload = text.encode("utf-8")
             if shutil.which("xclip"):
-                subprocess.run(["xclip", "-selection", "clipboard"], input=payload, env=env, timeout=5, check=True)
+                # Redirect stdout/stderr to DEVNULL so xclip's background owner process never blocks subprocess.run!
+                proc = subprocess.Popen(
+                    ["xclip", "-selection", "clipboard", "-i"],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env=env,
+                )
+                assert proc.stdin is not None
+                proc.stdin.write(payload)
+                proc.stdin.close()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
+                time.sleep(0.05)
                 subprocess.check_call(["xdotool", "key", "--clearmodifiers", "ctrl+v"], env=env, timeout=5)
             elif shutil.which("xsel"):
-                subprocess.run(["xsel", "-b", "--input"], input=payload, env=env, timeout=5, check=True)
+                subprocess.run(
+                    ["xsel", "-b", "--input"],
+                    input=payload,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env=env,
+                    timeout=5,
+                    check=True,
+                )
+                time.sleep(0.05)
                 subprocess.check_call(["xdotool", "key", "--clearmodifiers", "ctrl+v"], env=env, timeout=5)
             else:
-                return {"ok": False, "error": "UTF-8/multiline typing requires xclip or xsel (Tk fallback removed)"}
+                return {"ok": False, "error": "UTF-8/multiline typing requires xclip or xsel"}
         else:
             subprocess.check_call(["xdotool", "type", "--clearmodifiers", "--delay", "20", text], env=env, timeout=15)
     elif kind == "key":
@@ -995,6 +1028,8 @@ def _dispatch_x11_op(op: dict[str, Any]) -> dict[str, Any]:
         subprocess.check_call(["xdotool", "click", "--clearmodifiers", "--repeat", clicks, btn], env=env, timeout=10)
     elif kind == "wait":
         time.sleep(_clamp_wait_seconds(op.get("seconds", 0.5)))
+    elif kind in ("screenshot", "observe", "noop"):
+        pass
     else:
         return {"ok": False, "error": f"Unknown X11 op: {kind}"}
     return {"ok": True, "op": kind}
@@ -1036,6 +1071,8 @@ def main() -> None:
             if errors:
                 after["ok"] = False
                 after["error"] = "; ".join(errors)
+            else:
+                after["ok"] = True
             print(json.dumps(after))
     except Exception as exc:
         print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}))

@@ -1,7 +1,8 @@
-"""Safe container file upload, download, and command execution helpers (prevents E2BIG / ARG_MAX)."""
+"""Safe container file upload, download, and crash-proof command execution helpers."""
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import inspect
 import os
@@ -35,6 +36,7 @@ async def upload_text(
     content: str,
     *,
     executable: bool = False,
+    timeout_sec: float = 15.0,
 ) -> None:
     """Write UTF-8 text to `remote_path` via `env.upload_file`, falling back to 24KB chunked base64."""
     data = content.encode("utf-8", errors="replace")
@@ -49,7 +51,7 @@ async def upload_text(
                 tmp_path = tf.name
             res = upload_fn(Path(tmp_path), remote_path)
             if inspect.isawaitable(res):
-                await res
+                await asyncio.wait_for(res, timeout=float(timeout_sec))
                 uploaded = True
         except Exception:
             uploaded = False
@@ -87,7 +89,7 @@ async def download_text_or_bytes(
                 tmp_path = tf.name
             res = download_fn(container_path, Path(tmp_path))
             if inspect.isawaitable(res):
-                await res
+                await asyncio.wait_for(res, timeout=float(timeout_sec))
                 with open(tmp_path, "rb") as rf:
                     raw = rf.read(limit)
         except Exception:
@@ -119,11 +121,36 @@ async def exec_safe(
     env: BaseEnvironment,
     command: str,
     *,
-    timeout_sec: int = 60,
+    timeout_sec: int = 90,
 ) -> ExecResult:
-    """Run a shell command directly, or upload it to /tmp/work/_cmd.sh when >60 KB."""
-    if len(command.encode("utf-8", errors="replace")) > MAX_ARGV_BYTES:
-        script_path = "/tmp/work/_cmd.sh"
-        await upload_text(env, script_path, command, executable=True)
-        return await env.exec(f"bash {script_path}", timeout_sec=timeout_sec)
-    return await env.exec(command, timeout_sec=timeout_sec)
+    """Run a shell command cleanly (chunking >60 KB commands and catching command timeouts as rc=124)."""
+    eff_timeout = max(5, min(240, int(timeout_sec or 90)))
+    try:
+        if len(command.encode("utf-8", errors="replace")) > MAX_ARGV_BYTES:
+            script_path = "/tmp/work/_cmd.sh"
+            await upload_text(env, script_path, command, executable=True)
+            return await env.exec(f"bash {script_path}", timeout_sec=eff_timeout)
+        return await env.exec(command, timeout_sec=eff_timeout)
+    except (TimeoutError, asyncio.TimeoutError) as exc:
+        return ExecResult(
+            stdout="",
+            stderr=(
+                f"COMMAND_TIMEOUT (rc=124): Command exceeded {eff_timeout}s ({exc}). "
+                "Do NOT run slow sequential loops; use `python3 /tmp/work/extract.py fetch-pages --workers 8 --parse-html` "
+                "or Python `concurrent.futures.ThreadPoolExecutor` / bounded batches."
+            ),
+            return_code=124,
+        )
+    except RuntimeError as exc:
+        msg = str(exc)
+        if "timed out" in msg.lower() or "timeout" in msg.lower():
+            return ExecResult(
+                stdout="",
+                stderr=(
+                    f"COMMAND_TIMEOUT (rc=124): {msg}. "
+                    "Do NOT run slow sequential loops; use `python3 /tmp/work/extract.py fetch-pages --workers 8 --parse-html` "
+                    "or Python `concurrent.futures.ThreadPoolExecutor` / bounded batches."
+                ),
+                return_code=124,
+            )
+        raise

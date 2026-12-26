@@ -1,4 +1,4 @@
-"""Execution stages for VNPT Track 2 Harness v5.3."""
+"""Execution stages for VNPT Track 2 Harness v6.0."""
 
 from ._json_utils import extract_first_json_object, extract_last_json_object
 from .gui_engine import GUIEngine
@@ -10,8 +10,7 @@ from .post_audit import (
     verify_post_commit_readback,
 )
 from .prober import EnvManifest, run_prober
-from .solver_compiler import PolicySolverCompiler
-from .verifier_gate import GateVerdict, PreCommitGate, hash_staged_dir, staged_hashes_from_info
+from .verifier_gate import GateVerdict, PreCommitGate, hash_staged_dir, load_policy_docs, staged_hashes_from_info
 from .vision_batch import run_batch_inspect_documents
 
 __all__ = [
@@ -19,11 +18,11 @@ __all__ = [
     "EnvManifest",
     "GUIEngine",
     "GateVerdict",
-    "PolicySolverCompiler",
     "PreCommitGate",
     "extract_first_json_object",
     "extract_last_json_object",
     "hash_staged_dir",
+    "load_policy_docs",
     "promote_staged_outputs_if_needed",
     "run_batch_inspect_documents",
     "run_bounded_repair",

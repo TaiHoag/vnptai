@@ -190,6 +190,25 @@ def instruction_is_read_only(instruction: str) -> bool:
     return any(p in low for p in _READ_ONLY_PATTERNS)
 
 
+_EXPECTED_OUTPUT_RE = re.compile(r"/app/output/([A-Za-z0-9._/\-]+\.[A-Za-z0-9]{1,10})\b")
+
+
+def extract_expected_output_paths(instruction: str) -> list[str]:
+    """Deterministically extract concrete `/app/output/<file>` paths explicitly named in `instruction`."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for m in _EXPECTED_OUTPUT_RE.finditer(instruction or ""):
+        rel = m.group(1).strip().rstrip(".,;:!?)\"'`")
+        # Skip template/wildcard placeholders like `<...>` or `...` or directory-only examples ending in `/`
+        if not rel or "..." in rel or "<" in rel or ">" in rel or "*" in rel:
+            continue
+        full = f"/app/output/{rel}"
+        if full not in seen:
+            seen.add(full)
+            found.append(full)
+    return found
+
+
 def _eval_path_expr(node: ast.AST, env: dict[str, str]) -> str | None:
     """Best-effort static path resolution for Python AST nodes."""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):

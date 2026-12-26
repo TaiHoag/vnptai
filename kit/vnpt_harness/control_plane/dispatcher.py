@@ -1,4 +1,4 @@
-"""AsyncOpenAI 3-model dispatcher tailored to the VNPT AI Hackathon 2026 gateway."""
+"""AsyncOpenAI 3-model dispatcher tailored to the VNPT AI Hackathon 2026 gateway (v6.0)."""
 
 from __future__ import annotations
 
@@ -16,6 +16,75 @@ from harbor.models.agent.context import AgentContext
 from .budget import BudgetAndTimeGovernor
 
 VALID_PRO_EFFORTS = (None, "low", "medium", "xhigh")
+
+# Process-wide gentle concurrency semaphores + key-wide shared pacing/429 cooldown.
+# VNPT AI gateway RPM limits (idg_00000429) are enforced across the team API key across ALL tiers,
+# so a 429 on any tier pauses sibling tiers cleanly instead of cascading 429 storms.
+_TIER_SEMAPHORES: dict[tuple[int, str], asyncio.Semaphore] = {}
+_GLOBAL_PACER_LOCKS: dict[int, asyncio.Lock] = {}
+_TIER_LAST_LAUNCH: dict[tuple[int, str], float] = {}
+_GLOBAL_LAST_LAUNCH: dict[int, float] = {}
+_GLOBAL_COOLDOWN_UNTIL: dict[int, float] = {}
+_TIER_CONCURRENCY_LIMITS = {
+    "v-pro": 4,
+    "v-swift": 4,
+    "v-flash": 4,
+}
+_TIER_MIN_GAP_SEC = {
+    "v-pro": 1.5,
+    "v-swift": 0.4,
+    "v-flash": 0.5,
+}
+_GLOBAL_MIN_GAP_SEC = 0.45
+
+
+def _get_tier_semaphore(tier: str) -> asyncio.Semaphore:
+    loop_id = id(asyncio.get_running_loop())
+    key = (loop_id, tier)
+    sem = _TIER_SEMAPHORES.get(key)
+    if sem is None:
+        sem = asyncio.Semaphore(_TIER_CONCURRENCY_LIMITS.get(tier, 4))
+        _TIER_SEMAPHORES[key] = sem
+    return sem
+
+
+async def _pace_tier_launch(tier: str) -> None:
+    """Enforce gentle key-wide + per-tier launch spacing and shared 429 cooldown."""
+    loop_id = id(asyncio.get_running_loop())
+    key = (loop_id, tier)
+    lock = _GLOBAL_PACER_LOCKS.get(loop_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _GLOBAL_PACER_LOCKS[loop_id] = lock
+    async with lock:
+        now = time.monotonic()
+        cooldown_until = _GLOBAL_COOLDOWN_UNTIL.get(loop_id, 0.0)
+        tier_gap = _TIER_MIN_GAP_SEC.get(tier, 0.0)
+        last_tier = _TIER_LAST_LAUNCH.get(key, 0.0)
+        last_global = _GLOBAL_LAST_LAUNCH.get(loop_id, 0.0)
+        target = max(
+            cooldown_until,
+            last_tier + tier_gap if last_tier > 0 else 0.0,
+            last_global + _GLOBAL_MIN_GAP_SEC if last_global > 0 else 0.0,
+        )
+        wait = target - now
+        if wait > 0.01:
+            await asyncio.sleep(min(wait, 15.0))
+        ts = time.monotonic()
+        _TIER_LAST_LAUNCH[key] = ts
+        _GLOBAL_LAST_LAUNCH[loop_id] = ts
+
+
+def _record_tier_cooldown(tier: str, wait_s: float) -> None:
+    _ = tier
+    try:
+        loop_id = id(asyncio.get_running_loop())
+    except RuntimeError:
+        return
+    until = time.monotonic() + max(0.0, min(wait_s, 18.0))
+    if until > _GLOBAL_COOLDOWN_UNTIL.get(loop_id, 0.0):
+        _GLOBAL_COOLDOWN_UNTIL[loop_id] = until
+
 
 _CONTEXT_OVERFLOW_MARKERS = (
     "context length",
@@ -120,7 +189,6 @@ def _resolve_model_map(models_env: str | None, default_model_id: str | None) -> 
         if tier not in parsed and fallback:
             parsed[tier] = fallback
 
-    # Detect tier collapse where distinct logical tiers resolve to identical model IDs.
     tier_targets = {t: parsed.get(t, "") for t in ("v-flash", "v-swift", "v-pro") if parsed.get(t)}
     warning: str | None = None
     if len(tier_targets) >= 2 and len(set(tier_targets.values())) < len(tier_targets):
@@ -172,7 +240,7 @@ def _parse_tool_calls(message: Any) -> list[dict[str, Any]]:
 
 
 class ModelDispatcher:
-    """Cross-cutting dispatcher managing VNPT model quirks, retries, latency, and ATIF logging."""
+    """Cross-cutting dispatcher managing VNPT model quirks, retries, pacing, latency, and ATIF logging."""
 
     def __init__(
         self,
@@ -204,7 +272,7 @@ class ModelDispatcher:
         self._client = client or openai.AsyncOpenAI(
             base_url=base_url,
             api_key=api_key,
-            timeout=90.0,
+            timeout=150.0,
             max_retries=0,
         )
 
@@ -243,14 +311,14 @@ class ModelDispatcher:
         tool_choice: Any | None = None,
         enable_thinking: bool = False,
         reasoning_effort: str | None = None,
-        max_tokens: int = 2048,
+        max_tokens: int = 4096,
         temperature: float | None = None,
         response_format: dict[str, Any] | None = None,
         timeout: float | None = None,
     ) -> tuple[dict[str, Any], str | None, bool]:
         """Build gateway-compliant Chat Completions kwargs keyed on the resolved model_id."""
         if tier not in ("v-flash", "v-swift", "v-pro"):
-            tier = "v-swift"
+            tier = "v-pro"
         model_id = self.resolve_model(tier)
         kwargs: dict[str, Any] = {
             "model": model_id,
@@ -270,19 +338,21 @@ class ModelDispatcher:
                 kwargs["reasoning_effort"] = reasoning_effort
                 effective_reasoning = reasoning_effort
                 thinking_active = True
-            # Never send chat_template_kwargs to pro models.
             kwargs.pop("extra_body", None)
         else:
-            # Never send reasoning_effort to non-pro models.
             kwargs.pop("reasoning_effort", None)
             if enable_thinking:
                 kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": True}}
                 thinking_active = True
 
-        if _is_pro_model(model_id) and effective_reasoning == "low":
-            effective_max_tokens = max(max_tokens, 2048)
-        elif _is_pro_model(model_id) and effective_reasoning in ("medium", "xhigh"):
-            effective_max_tokens = max(max_tokens, 8192)
+        # Accuracy-first max_tokens floors so reasoning + large write_file(/tmp/work/solver.py)
+        # calls NEVER truncate mid-JSON (a ceiling costs 0 extra tokens on short replies).
+        if _is_pro_model(model_id) and effective_reasoning == "xhigh":
+            effective_max_tokens = max(max_tokens, 20480)
+        elif _is_pro_model(model_id) and effective_reasoning == "medium":
+            effective_max_tokens = max(max_tokens, 16384)
+        elif _is_pro_model(model_id) and effective_reasoning == "low":
+            effective_max_tokens = max(max_tokens, 12288)
         elif thinking_active:
             effective_max_tokens = max(max_tokens, 4096)
         else:
@@ -312,7 +382,16 @@ class ModelDispatcher:
         if response_format is not None:
             kwargs["response_format"] = response_format
 
-        kwargs["timeout"] = timeout if timeout is not None else self.governor.request_timeout_sec()
+        if timeout is not None:
+            raw_timeout = float(timeout)
+        else:
+            try:
+                raw_timeout = float(self.governor.request_timeout_sec(effective_reasoning))
+            except TypeError:
+                raw_timeout = float(self.governor.request_timeout_sec())
+        # Never let a single API call hang past Harbor's hard trial wall-clock cutoff.
+        rem_cap = max(15.0, self.governor.remaining_sec() - 12.0)
+        kwargs["timeout"] = min(raw_timeout, rem_cap)
         return kwargs, effective_reasoning, thinking_active
 
     async def complete(
@@ -325,14 +404,14 @@ class ModelDispatcher:
         tool_choice: Any | None = None,
         enable_thinking: bool = False,
         reasoning_effort: str | None = None,
-        max_tokens: int = 2048,
+        max_tokens: int = 4096,
         temperature: float | None = None,
         response_format: dict[str, Any] | None = None,
         log_subcall_stage: str | None = None,
         parent_step_id: int | None = None,
         parent_tool_call_id: str | None = None,
     ) -> DispatchResult:
-        """Execute a Chat Completions request with validation, retries, latency tracking, and full ATIF parity."""
+        """Execute a Chat Completions request with validation, retries, concurrency pacing, and full ATIF parity."""
         _validate_messages(messages)
 
         cur_max_tokens = max_tokens
@@ -367,7 +446,6 @@ class ModelDispatcher:
                 max_tokens=cur_max_tokens,
                 temperature=cur_temperature,
                 response_format=response_format,
-                timeout=self.governor.request_timeout_sec(),
             )
             sampling_params = {
                 "temperature": kwargs.get("temperature"),
@@ -377,8 +455,14 @@ class ModelDispatcher:
                 "reasoning_effort": eff_reasoning,
             }
             t0 = time.monotonic()
+            sem = _get_tier_semaphore(tier)
             try:
-                response = await self._client.chat.completions.create(**kwargs)
+                async with sem:
+                    if self._client is not None and not isinstance(self._client, type):
+                        # Only pace real network clients (skip tiny mock delays in unit tests when base_url is example.invalid).
+                        if "example.invalid" not in self.base_url:
+                            await _pace_tier_launch(tier)
+                    response = await self._client.chat.completions.create(**kwargs)
             except openai.BadRequestError as exc:
                 msg = _extract_error_message(exc).lower()
                 if any(marker in msg for marker in _CONTEXT_OVERFLOW_MARKERS):
@@ -410,7 +494,7 @@ class ModelDispatcher:
                 if any(marker in msg for marker in _PERMANENT_QUOTA_MARKERS):
                     raise BudgetExceededError(_extract_error_message(exc)) from exc
                 infra_attempts += 1
-                if infra_attempts < 4 and self.governor.remaining_sec() > 60.0:
+                if infra_attempts < 6 and self.governor.remaining_sec() > 45.0:
                     retry_after = 0.0
                     resp = getattr(exc, "response", None)
                     hdrs = getattr(resp, "headers", None) if resp is not None else None
@@ -418,24 +502,31 @@ class ModelDispatcher:
                         raw_ra = hdrs.get("retry-after") or hdrs.get("Retry-After")
                         if raw_ra:
                             try:
-                                retry_after = min(45.0, max(1.0, float(raw_ra)))
+                                retry_after = min(30.0, max(1.0, float(raw_ra)))
                             except ValueError:
                                 retry_after = 0.0
-                    wait_s = retry_after or min(35.0, (8.0 * infra_attempts) + random.uniform(1.0, 4.0))
-                    wait_s = min(wait_s, max(1.0, self.governor.remaining_sec() - 45.0))
+                    wait_s = retry_after or min(24.0, (3.5 * infra_attempts) + random.uniform(0.5, 2.5))
+                    wait_s = min(wait_s, max(1.0, self.governor.remaining_sec() - 35.0))
+                    if "example.invalid" not in self.base_url:
+                        _record_tier_cooldown(tier, wait_s)
                     await _sleep_and_record(wait_s, "rate_limit_429", infra_attempts, msg)
                     continue
                 raise
             except openai.APITimeoutError as exc:
                 infra_attempts += 1
+                # If xhigh/medium timed out once, step down reasoning effort on retry so we don't repeat a 120s timeout.
+                if cur_reasoning_effort == "xhigh":
+                    cur_reasoning_effort = "medium"
+                elif cur_reasoning_effort == "medium" and infra_attempts >= 2:
+                    cur_reasoning_effort = "low"
                 if infra_attempts < max_infra_attempts and self.governor.remaining_sec() > 45.0:
-                    await _sleep_and_record(random.uniform(1.5, 3.5) * infra_attempts, "timeout", infra_attempts, str(exc))
+                    await _sleep_and_record(random.uniform(1.5, 3.0) * infra_attempts, "timeout", infra_attempts, str(exc))
                     continue
                 raise openai.APIConnectionError(request=exc.request) from exc
             except openai.APIConnectionError as exc:
                 infra_attempts += 1
                 if infra_attempts < max_infra_attempts and self.governor.remaining_sec() > 45.0:
-                    await _sleep_and_record(random.uniform(1.5, 3.5) * infra_attempts, "connection_error", infra_attempts, str(exc))
+                    await _sleep_and_record(random.uniform(1.5, 3.0) * infra_attempts, "connection_error", infra_attempts, str(exc))
                     continue
                 raise
             except openai.APIStatusError as exc:
@@ -479,22 +570,33 @@ class ModelDispatcher:
                 self.governor.record_stage_usage(log_subcall_stage, prompt_tokens, completion_tokens, cached_tokens)
             self.governor.sync_context(self.context)
 
-            # Decide if this HTTP 200 response will be discarded for a truncation retry.
             retry_reason: str | None = None
             next_max_tokens = cur_max_tokens
             next_enable_thinking = cur_enable_thinking
             next_reasoning_effort = cur_reasoning_effort
             next_temperature = cur_temperature
 
+            def _has_truncated_tool_args(tcs: list[dict[str, Any]]) -> bool:
+                for tc in tcs:
+                    if tc.get("parse_error"):
+                        return True
+                    fn = tc.get("name")
+                    a = tc.get("arguments") or {}
+                    if fn == "write_file" and not str(a.get("content") or "").strip():
+                        return True
+                    if fn == "run_shell" and not str(a.get("command") or "").strip():
+                        return True
+                return False
+
             if (
-                finish_reason == "length"
+                (finish_reason == "length" or (completion_tokens >= int(kwargs["max_tokens"]) - 16))
                 and tool_calls
-                and any(tc.get("parse_error") for tc in tool_calls)
+                and _has_truncated_tool_args(tool_calls)
                 and truncation_retries < 1
                 and self.governor.remaining_sec() > 45.0
             ):
                 retry_reason = "truncated_tool_json"
-                next_max_tokens = min(16384, max(cur_max_tokens * 2, 8192))
+                next_max_tokens = min(24576, max(int(kwargs["max_tokens"]) + 8192, 20480))
             elif (
                 finish_reason == "length"
                 and not content.strip()
@@ -503,21 +605,22 @@ class ModelDispatcher:
                 and truncation_retries < 2
                 and self.governor.remaining_sec() > 45.0
             ):
-                if truncation_retries == 0:
+                if truncation_retries == 0 and int(kwargs["max_tokens"]) < 24576:
                     retry_reason = "truncated_thinking_expand"
-                    next_max_tokens = 16384
+                    next_max_tokens = 24576
+                elif _is_pro_model(model_used) and cur_reasoning_effort in ("xhigh", "medium"):
+                    retry_reason = "truncated_thinking_stepdown"
+                    next_reasoning_effort = "medium" if cur_reasoning_effort == "xhigh" else "low"
+                    next_max_tokens = 12288
                 else:
                     retry_reason = "truncated_thinking_disable"
                     next_enable_thinking = False
                     next_reasoning_effort = None
                     next_max_tokens = 4096
-                    next_temperature = None  # Re-derive sampling defaults for thinking_active=False (0.0 / 1.0)
+                    next_temperature = None
 
             will_discard = retry_reason is not None
 
-            # Log EVERY HTTP 200 response as a flat top-level ATIF Step:
-            # - subcalls always logged here;
-            # - main-loop calls logged here when discarded so zero tokens are lost.
             if self.trajectory is not None and (log_subcall_stage or will_discard):
                 step_stage = log_subcall_stage or "main_truncation_retry"
                 try:
@@ -567,7 +670,6 @@ class ModelDispatcher:
                         }
                         for tc in tool_calls
                     ]
-            # Never re-inject reasoning_content into chat history (kept on DispatchResult for ATIF only).
             raw_dict.pop("reasoning_content", None)
 
             return DispatchResult(

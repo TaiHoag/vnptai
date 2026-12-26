@@ -1,8 +1,20 @@
-"""Stage 5: Fail-closed Pre-Commit Gate (symbolic checks + grounded v-pro batch/GUI critics)."""
+"""Stage 2 (v6.0): 2-Layer Fail-Closed Commit Boundary.
+
+Layer A — Deterministic Gate (0 LLM tokens):
+  E3 SHA-256 input integrity, read-only enforcement, idempotency/duplicate mutation checks,
+  staged deliverable validation (JSON/CSV/XML/UTF-8/XLSX LibreOffice formula check),
+  expected `/app/output/` path reconciliation, and GUI scope-manifest completeness.
+
+Layer B — High-Rigor Independent Policy Auditor (`v-pro`, `reasoning_effort='medium'`):
+  Audits full solver code (<=16K), full diagnostic output (<=8K), policy_checklist,
+  staged deliverables, and planned mutations against verbatim `instruction` and
+  chronological `policy_docs` (<=56K).
+"""
 
 from __future__ import annotations
 
 import json
+import posixpath
 import shlex
 from dataclasses import dataclass
 from typing import Any
@@ -11,8 +23,15 @@ from harbor.environments.base import BaseEnvironment
 
 from ..control_plane.budget import BudgetAndTimeGovernor
 from ..control_plane.dispatcher import ModelDispatcher
+from ..control_plane.guards import (
+    build_input_write_re,
+    extract_expected_output_paths,
+    instruction_is_read_only,
+    strip_python_comments_for_guard,
+)
 from ._json_utils import extract_first_json_object, extract_last_json_object
-from .solver_compiler import load_policy_docs
+
+_POLICY_DOCS_CHAR_CAP = 56_000
 
 
 @dataclass
@@ -35,8 +54,67 @@ class GateVerdict:
         }
 
 
+def _truncate_docs_chronological(raw_docs: dict[str, Any], char_cap: int = _POLICY_DOCS_CHAR_CAP) -> dict[str, Any]:
+    """Preserve newer/addendum/override docs first when capping total policy text."""
+    if not raw_docs:
+        return {}
+    total = sum(len(json.dumps(v, ensure_ascii=False)) for v in raw_docs.values())
+    if total <= char_cap:
+        return raw_docs
+
+    def _sort_key(item: tuple[str, Any]) -> tuple[int, int, str]:
+        name, val = item
+        hints = val.get("override_hints", []) if isinstance(val, dict) else []
+        dates = val.get("dates", []) if isinstance(val, dict) else []
+        low = name.lower()
+        is_override = (
+            0
+            if (hints or any(k in low for k in ("bo_sung", "phu_luc", "addendum", "override", "errata", "dinh_chinh", "dieu_chinh")))
+            else 1
+        )
+        date_rank = -int(max(dates).replace("-", "")) if dates and max(dates).replace("-", "").isdigit() else 0
+        return (is_override, date_rank, low)
+
+    ordered = sorted(raw_docs.items(), key=_sort_key)
+    out: dict[str, Any] = {}
+    used = 0
+    per_doc_cap = max(5_000, char_cap // max(1, min(len(ordered), 6)))
+    for k, v in ordered:
+        txt = v.get("text", "") if isinstance(v, dict) else str(v)
+        if len(txt) > per_doc_cap:
+            head = int(per_doc_cap * 0.65)
+            tail = per_doc_cap - head - 60
+            trimmed = f"{txt[:head]}\n...[TRUNCATED {len(txt) - head - tail} chars]...\n{txt[-tail:]}"
+            v_out = {**v, "text": trimmed} if isinstance(v, dict) else trimmed
+        else:
+            v_out = v
+        cost = len(json.dumps({k: v_out}, ensure_ascii=False))
+        if used + cost > char_cap and out:
+            continue
+        out[k] = v_out
+        used += cost
+    return out
+
+
+async def load_policy_docs(env: BaseEnvironment) -> tuple[dict[str, Any], str | None]:
+    """Load /tmp/work/policy_docs.json cleanly; returns (docs, error_msg)."""
+    try:
+        res = await env.exec("cat /tmp/work/policy_docs.json 2>/dev/null || echo '{}'", timeout_sec=15)
+        if res.return_code != 0:
+            return {}, f"policy_docs read rc={res.return_code}: {(res.stderr or '')[:200]}"
+        raw = (res.stdout or "").strip()
+        if not raw:
+            return {}, None
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            return {}, "policy_docs.json is not a JSON object"
+        return _truncate_docs_chronological(parsed), None
+    except Exception as exc:
+        return {}, f"policy_docs load error: {type(exc).__name__}: {exc}"
+
+
 def _parse_verdict(text: str) -> GateVerdict:
-    """Non-greedy JSONDecoder scan extracting the first valid verdict object (fail-closed on unparseable)."""
+    """Non-greedy JSONDecoder scan extracting the first valid verdict object (fail-closed)."""
     s = (text or "").strip()
     if not s:
         return GateVerdict(
@@ -49,7 +127,6 @@ def _parse_verdict(text: str) -> GateVerdict:
         s,
         predicate=lambda obj: "verdict" in obj or "failure_layer" in obj,
     )
-
     if parsed is None:
         return GateVerdict(
             verdict="REJECT",
@@ -80,12 +157,18 @@ def _parse_verdict(text: str) -> GateVerdict:
 
 
 def _check_duplicate_external_mutations(external_mutations: list[Any]) -> str | None:
-    """Detect exact duplicate email sends or identical mutation entries without forbidding fresh emails."""
+    """Detect duplicate idempotency keys, duplicate email replies, or identical mutation entries."""
+    seen_keys: set[str] = set()
     seen_emails: set[tuple[str, str, str]] = set()
     seen_replies: set[tuple[str, str]] = set()
     for item in external_mutations:
         if not isinstance(item, dict):
             continue
+        ikey = str(item.get("idempotency_key") or "").strip()
+        if ikey:
+            if ikey in seen_keys:
+                return f"Duplicate idempotency_key detected in external_mutations: {ikey!r}."
+            seen_keys.add(ikey)
         kind = str(item.get("kind") or item.get("type") or item.get("method") or "").lower()
         endpoint = str(item.get("url") or item.get("endpoint") or item.get("path") or "").lower()
         is_mail = ("mail" in endpoint or "email" in kind or "to" in item) and ("send" in endpoint or "reply" in kind or "to" in item)
@@ -137,82 +220,45 @@ def _scan_json_sanity(
     if isinstance(obj, dict):
         if not obj:
             key_label = prefix or "<root>"
-            warnings.append(
-                f"{rel}: '{key_label}' is {{}} (empty object) while /tmp/work/extracted/ has {extracted_bytes}B"
-            )
+            warnings.append(f"{rel}: '{key_label}' is {{}} (empty object) while /tmp/work/extracted/ has {extracted_bytes}B")
             return
         for k, v in obj.items():
             if len(warnings) >= _MAX_SANITY_WARNINGS:
                 return
             key_path = f"{prefix}.{k}" if prefix else str(k)
             if v is None:
-                warnings.append(
-                    f"{rel}: '{key_path}' is null while /tmp/work/extracted/ has {extracted_bytes}B"
-                )
+                warnings.append(f"{rel}: '{key_path}' is null while /tmp/work/extracted/ has {extracted_bytes}B")
             elif isinstance(v, bool):
                 continue
             elif isinstance(v, (int, float)) and v == 0:
-                warnings.append(
-                    f"{rel}: '{key_path}' is {v} (zero) while /tmp/work/extracted/ has {extracted_bytes}B"
-                )
+                warnings.append(f"{rel}: '{key_path}' is {v} (zero) while /tmp/work/extracted/ has {extracted_bytes}B")
             elif isinstance(v, str):
                 stripped = v.strip()
                 if stripped == "":
-                    warnings.append(
-                        f"{rel}: '{key_path}' is \"\" (empty string) while /tmp/work/extracted/ has {extracted_bytes}B"
-                    )
+                    warnings.append(f"{rel}: '{key_path}' is \"\" (empty string) while /tmp/work/extracted/ has {extracted_bytes}B")
                 elif stripped.upper() in _SANITY_SENTINELS:
-                    warnings.append(
-                        f"{rel}: '{key_path}' is {v!r} (sentinel/placeholder) while /tmp/work/extracted/ has {extracted_bytes}B"
-                    )
+                    warnings.append(f"{rel}: '{key_path}' is {v!r} (sentinel/placeholder) while /tmp/work/extracted/ has {extracted_bytes}B")
             elif isinstance(v, list):
                 if not v:
-                    warnings.append(
-                        f"{rel}: '{key_path}' is [] (empty list) while /tmp/work/extracted/ has {extracted_bytes}B"
-                    )
+                    warnings.append(f"{rel}: '{key_path}' is [] (empty list) while /tmp/work/extracted/ has {extracted_bytes}B")
                 elif depth < 3:
                     for idx, item in enumerate(v[:5]):
                         if isinstance(item, dict):
-                            _scan_json_sanity(
-                                item,
-                                rel=rel,
-                                extracted_bytes=extracted_bytes,
-                                warnings=warnings,
-                                prefix=f"{key_path}[{idx}]",
-                                depth=depth + 1,
-                            )
+                            _scan_json_sanity(item, rel=rel, extracted_bytes=extracted_bytes, warnings=warnings, prefix=f"{key_path}[{idx}]", depth=depth + 1)
             elif isinstance(v, dict):
                 if not v:
-                    warnings.append(
-                        f"{rel}: '{key_path}' is {{}} (empty object) while /tmp/work/extracted/ has {extracted_bytes}B"
-                    )
+                    warnings.append(f"{rel}: '{key_path}' is {{}} (empty object) while /tmp/work/extracted/ has {extracted_bytes}B")
                 elif depth < 4:
-                    _scan_json_sanity(
-                        v,
-                        rel=rel,
-                        extracted_bytes=extracted_bytes,
-                        warnings=warnings,
-                        prefix=key_path,
-                        depth=depth + 1,
-                    )
+                    _scan_json_sanity(v, rel=rel, extracted_bytes=extracted_bytes, warnings=warnings, prefix=key_path, depth=depth + 1)
     elif isinstance(obj, list):
         if not obj:
             key_label = prefix or "<root>"
-            warnings.append(
-                f"{rel}: '{key_label}' is [] (empty array) while /tmp/work/extracted/ has {extracted_bytes}B"
-            )
+            warnings.append(f"{rel}: '{key_label}' is [] (empty array) while /tmp/work/extracted/ has {extracted_bytes}B")
             return
         if depth < 3:
             for idx, item in enumerate(obj[:5]):
                 if isinstance(item, dict):
-                    _scan_json_sanity(
-                        item,
-                        rel=rel,
-                        extracted_bytes=extracted_bytes,
-                        warnings=warnings,
-                        prefix=f"{prefix}[{idx}]" if prefix else f"[{idx}]",
-                        depth=depth + 1,
-                    )
+                    _scan_json_sanity(item, rel=rel, extracted_bytes=extracted_bytes, warnings=warnings, prefix=f"{prefix}[{idx}]" if prefix else f"[{idx}]", depth=depth + 1)
 
 
 async def _detect_sanity_warnings(staged_info: dict[str, Any], env: BaseEnvironment) -> list[str]:
@@ -222,10 +268,7 @@ async def _detect_sanity_warnings(staged_info: dict[str, Any], env: BaseEnvironm
         f
         for f in files
         if isinstance(f, dict)
-        and (
-            str(f.get("ext") or "").lower() == ".json"
-            or str(f.get("rel") or f.get("path") or "").lower().endswith(".json")
-        )
+        and (str(f.get("ext") or "").lower() == ".json" or str(f.get("rel") or f.get("path") or "").lower().endswith(".json"))
     ]
     if not json_files:
         return []
@@ -262,29 +305,20 @@ async def _detect_sanity_warnings(staged_info: dict[str, Any], env: BaseEnvironm
             raw_json = preview
         elif finfo.get("path") and int(finfo.get("size") or 0) <= 200_000:
             try:
-                r_file = await env.exec(
-                    f"head -c 200000 {shlex.quote(str(finfo['path']))}",
-                    timeout_sec=10,
-                )
+                r_file = await env.exec(f"head -c 200000 {shlex.quote(str(finfo['path']))}", timeout_sec=10)
                 if r_file.return_code == 0 and (r_file.stdout or "").strip():
                     raw_json = r_file.stdout
             except Exception:
                 raw_json = None
         elif isinstance(preview, str) and preview.strip():
             raw_json = preview
-
         if not raw_json:
             continue
         try:
             parsed = json.loads(raw_json)
         except Exception:
             continue
-        _scan_json_sanity(
-            parsed,
-            rel=rel,
-            extracted_bytes=extracted_bytes,
-            warnings=warnings,
-        )
+        _scan_json_sanity(parsed, rel=rel, extracted_bytes=extracted_bytes, warnings=warnings)
     return warnings
 
 
@@ -339,7 +373,7 @@ async def hash_staged_dir(
 
 
 class PreCommitGate:
-    """Stage 5 Gate: fail-closed symbolic verification + grounded v-pro critics."""
+    """v6.0 Stage 2 Gate: Fail-closed Layer A deterministic verification + Layer B `v-pro` (`medium`) auditor."""
 
     def __init__(self, dispatcher: ModelDispatcher, governor: BudgetAndTimeGovernor | None = None) -> None:
         self.dispatcher = dispatcher
@@ -393,22 +427,40 @@ class PreCommitGate:
         except Exception as exc:
             return {}, f"staged-inspect failed: {type(exc).__name__}: {exc}"
 
-    async def _load_solver_code(self, env: BaseEnvironment, solver_path: str) -> str:
-        if not solver_path:
+    async def _audit_staged_xlsx(self, env: BaseEnvironment, staged_info: dict[str, Any]) -> list[str]:
+        """Run LibreOffice recalc & formula error audit on any staged `.xlsx` files BEFORE approving commit."""
+        xlsx_paths = [
+            str(f.get("path"))
+            for f in (staged_info.get("files") or [])
+            if isinstance(f, dict) and str(f.get("path", "")).lower().endswith(".xlsx")
+        ]
+        if not xlsx_paths:
+            return []
+        py_chk = (
+            "import json, pathlib, sys; sys.path.insert(0, '/tmp/work'); "
+            "from _ooxml import audit_xlsx; "
+            f"paths = {xlsx_paths!r}; "
+            "issues = []; "
+            "[issues.extend(audit_xlsx(pathlib.Path(p), recalc_check=True).get('issues') or []) for p in paths]; "
+            "print(json.dumps({'issues': issues}, ensure_ascii=False))"
+        )
+        try:
+            res = await env.exec(f"python3 -c {shlex.quote(py_chk)}", timeout_sec=45)
+            data = extract_last_json_object(res.stdout or "")
+            if isinstance(data, dict) and isinstance(data.get("issues"), list):
+                return [str(x) for x in data["issues"] if x]
+        except Exception:
+            pass
+        return []
+
+    async def _load_text_preview(self, env: BaseEnvironment, path: str, max_bytes: int = 16_000) -> str:
+        if not path:
             return ""
         try:
             res = await env.exec(
-                f"test -f {json.dumps(solver_path)} && head -c 8000 {json.dumps(solver_path)} || true",
+                f"test -f {shlex.quote(path)} && head -c {int(max_bytes)} {shlex.quote(path)} || true",
                 timeout_sec=10,
             )
-            return (res.stdout or "").strip()
-        except Exception:
-            return ""
-
-    async def _load_gui_notes(self, env: BaseEnvironment) -> str:
-        """Load any extracted GUI notes/evidence saved in /tmp/work/gui_notes.md for no-/app/files GUI tasks."""
-        try:
-            res = await env.exec("test -f /tmp/work/gui_notes.md && head -c 6000 /tmp/work/gui_notes.md || true", timeout_sec=10)
             return (res.stdout or "").strip()
         except Exception:
             return ""
@@ -425,18 +477,34 @@ class PreCommitGate:
         is_biz_http: bool = False,
         solver_output: str = "",
         require_critic: bool = True,
+        input_dirs: list[str] | None = None,
         parent_step_id: int | None = None,
         parent_tool_call_id: str | None = None,
     ) -> tuple[GateVerdict, str]:
-        """Run fail-closed symbolic checks + fresh-context v-pro batch critic grounded on solver_output."""
+        """Run Layer A deterministic verification + Layer B `v-pro` (`medium`) independent policy audit."""
         self.last_staged_hashes = {}
         self.last_sanity_warnings = []
 
+        # --- LAYER A: DETERMINISTIC HARD CHECKS ---
         intact_err = await self.check_inputs_intact(env)
         if intact_err is not None:
             return intact_err, "symbolic-input-intact"
 
         ext_muts = list(action_plan.get("external_mutations") or [])
+        commit_script = str(action_plan.get("commit_script") or "").strip()
+
+        # Read-only contract check.
+        if instruction_is_read_only(instruction) and (ext_muts or commit_script):
+            return (
+                GateVerdict(
+                    verdict="REJECT",
+                    failure_layer="SCOPE_VIOLATION",
+                    defect="Task instruction specifies a strictly READ-ONLY contract, but external_mutations/commit_script is non-empty.",
+                    fix_hint="Remove all external_mutations and commit_script; submit only read-only outputs.",
+                ),
+                "symbolic-readonly-contract",
+            )
+
         dup_err = _check_duplicate_external_mutations(ext_muts)
         if dup_err:
             return (
@@ -449,23 +517,51 @@ class PreCommitGate:
                 "symbolic-dup-mutation",
             )
 
+        # Inspect commit_script if provided (verify exists & zero protected input writes).
+        commit_script_code = ""
+        if commit_script:
+            commit_script_code = await self._load_text_preview(env, commit_script, max_bytes=10_000)
+            if not commit_script_code:
+                return (
+                    GateVerdict(
+                        verdict="REJECT",
+                        failure_layer="FORMAT",
+                        defect=f"Declared commit_script does not exist or is empty: {commit_script}",
+                        fix_hint="Write the verified commit script before calling submit_action_plan, or use structured external_mutations.",
+                    ),
+                    "symbolic-missing-commit-script",
+                )
+            in_re = build_input_write_re(input_dirs)
+            if in_re.search(strip_python_comments_for_guard(commit_script_code)):
+                return (
+                    GateVerdict(
+                        verdict="REJECT",
+                        failure_layer="SCOPE_VIOLATION",
+                        defect=f"commit_script {commit_script} attempts to write to protected input directories or auth files.",
+                        fix_hint="Remove all writes to protected input dirs / .session / .gui_token from commit_script.",
+                    ),
+                    "symbolic-commit-script-e3",
+                )
+
         staged_info, staged_err = await self._inspect_staged_deliverables(env)
         self.last_staged_hashes = staged_hashes_from_info(staged_info)
         if staged_err:
-            # Missing staged_output directory on pure-GUI or empty-output tasks is non-fatal.
             if not is_gui and action_plan.get("outputs"):
                 return (
                     GateVerdict(
                         verdict="REJECT",
                         failure_layer="FORMAT",
                         defect=f"Cannot inspect staged deliverables: {staged_err}",
-                        fix_hint="Verify /tmp/work/staged_output/ exists and extract.py staged-inspect succeeds.",
+                        fix_hint="Write deliverables to `/tmp/work/staged_output/` before submitting.",
                     ),
                     "symbolic-staged-error",
                 )
+
         staged_issues = list(staged_info.get("issues") or [])
         critical_issues = [
-            i for i in staged_issues if any(k in str(i).upper() for k in ("EMPTY", "INVALID_JSON", "INVALID_XML", "XLSX_ERROR", "MOJIBAKE", "REPLACEMENT_CHAR"))
+            i
+            for i in staged_issues
+            if any(k in str(i).upper() for k in ("EMPTY", "INVALID_JSON", "INVALID_XML", "XLSX_ERROR", "MOJIBAKE", "REPLACEMENT_CHAR"))
         ]
         if critical_issues and not is_gui:
             return (
@@ -473,17 +569,74 @@ class PreCommitGate:
                     verdict="REJECT",
                     failure_layer="FORMAT",
                     defect=f"Staged deliverable defects: {critical_issues[:6]}",
-                    fix_hint="Fix formatting/encoding/empty-file errors in /tmp/work/staged_output/ before submitting.",
+                    fix_hint="Fix empty/invalid JSON/CSV/XML/XLSX/mojibake defects in `/tmp/work/staged_output/` before submitting.",
                 ),
                 "symbolic-staged-defects",
             )
 
+        # Reconcile explicitly named `/app/output/<file>` deliverables from instruction.md.
+        if not is_gui:
+            expected_paths = extract_expected_output_paths(instruction)
+            if expected_paths:
+                staged_rels = {
+                    str(f.get("rel") or "").strip().replace("\\", "/")
+                    for f in (staged_info.get("files") or [])
+                    if isinstance(f, dict)
+                }
+                staged_bases = {posixpath.basename(r) for r in staged_rels}
+                missing_expected: list[str] = []
+                for ep in expected_paths:
+                    rel = ep[len("/app/output/") :].lstrip("/")
+                    if rel not in staged_rels and (("/" in rel) or (posixpath.basename(rel) not in staged_bases)):
+                        missing_expected.append(ep)
+                if missing_expected:
+                    return (
+                        GateVerdict(
+                            verdict="REJECT",
+                            failure_layer="FORMAT",
+                            defect=f"Missing required output deliverable(s) in /tmp/work/staged_output/: {missing_expected}",
+                            fix_hint=f"Generate and stage every required output file ({missing_expected}) under /tmp/work/staged_output/ with matching relative paths.",
+                        ),
+                        "symbolic-missing-expected-output",
+                    )
+
+        # Deterministic LibreOffice XLSX formula audit on staged spreadsheets BEFORE commit.
+        xlsx_issues = await self._audit_staged_xlsx(env, staged_info)
+        if xlsx_issues:
+            return (
+                GateVerdict(
+                    verdict="REJECT",
+                    failure_layer="FORMAT",
+                    defect=f"Staged XLSX LibreOffice formula/audit errors: {xlsx_issues[:6]}",
+                    fix_hint="Fix Excel formulas/values using `extract.py xlsx-patch` so LibreOffice recalculates with zero errors.",
+                ),
+                "symbolic-xlsx-recalc",
+            )
+
+        # GUI completeness check (prevents exiting with 0 items committed!).
         committed_item_ids = sorted(
             str(k) for k, v in (state.get("items_status") or {}).items() if v == "COMMITTED"
         )
-        # Never fast-approve mutating BIZ_HTTP or tasks requiring critic review.
-        is_mutating_biz = is_biz_http or bool(ext_muts)
-        if is_gui and not require_critic and not is_mutating_biz:
+        scope_manifest = state.get("gui_scope_manifest") or {}
+        if is_gui:
+            pending_in_scope = [
+                str(k)
+                for k, v in scope_manifest.items()
+                if isinstance(v, dict)
+                and v.get("in_scope") is True
+                and str(v.get("status", "")).upper() not in ("COMMITTED", "COMMITTED_VERIFIED", "DONE")
+                and str(k) not in committed_item_ids
+            ]
+            if pending_in_scope:
+                return (
+                    GateVerdict(
+                        verdict="REJECT",
+                        failure_layer="SCOPE_VIOLATION",
+                        defect=f"In-scope GUI item(s) still PENDING (not committed on screen): {pending_in_scope}",
+                        fix_hint="Execute `gui_act_commit` for every pending in-scope item and verify visual change before submitting.",
+                    ),
+                    "symbolic-gui-pending-items",
+                )
             claimed = [str(x) for x in (action_plan.get("processed_item_ids") or [])]
             missing = [x for x in claimed if x not in committed_item_ids]
             if missing:
@@ -492,12 +645,19 @@ class PreCommitGate:
                         verdict="REJECT",
                         failure_layer="SCOPE_VIOLATION",
                         defect=f"Claimed processed GUI items not committed: {missing}",
-                        fix_hint="Commit each missing item via gui_act_commit or remove it from processed_item_ids.",
+                        fix_hint="Commit each missing item via `gui_act_commit` or correct processed_item_ids.",
                     ),
                     "symbolic-gui-completeness",
                 )
-            return GateVerdict(verdict="APPROVE", failure_layer="NONE"), "symbolic-gui-verified"
+            if not require_critic and not ext_muts:
+                return GateVerdict(verdict="APPROVE", failure_layer="NONE"), "symbolic-gui-verified"
 
+        # Fast-approve ONLY when require_critic is False AND task has no HTTP/external mutations.
+        is_mutating_biz = is_biz_http or bool(ext_muts) or bool(commit_script)
+        if not require_critic and not is_mutating_biz:
+            return GateVerdict(verdict="APPROVE", failure_layer="NONE"), "symbolic-deterministic-approved"
+
+        # --- LAYER B: HIGH-RIGOR INDEPENDENT `v-pro` (`medium`) POLICY AUDITOR ---
         policy_docs, policy_err = await load_policy_docs(env)
         if policy_err and not is_gui:
             return (
@@ -510,54 +670,51 @@ class PreCommitGate:
                 "symbolic-grounding-error",
             )
 
-        solver_path = str(action_plan.get("solver_path") or "/tmp/work/policy_solver.py")
-        solver_code = await self._load_solver_code(env, solver_path)
+        solver_path = str(action_plan.get("solver_path") or "/tmp/work/solver.py")
+        solver_code = await self._load_text_preview(env, solver_path, max_bytes=16_000)
+        if not solver_code and solver_path != "/tmp/work/policy_solver.py":
+            solver_code = await self._load_text_preview(env, "/tmp/work/policy_solver.py", max_bytes=16_000)
         sanity_warnings = await _detect_sanity_warnings(staged_info, env)
         self.last_sanity_warnings = list(sanity_warnings)
 
         critic_system = (
-            "You are an independent Stage 5 Pre-Commit Critic. Audit `action_plan`, `solver_output`, and `staged_deliverables` "
-            "strictly against verbatim `instruction` and `policy_docs`.\n"
-            "CHECK:\n"
-            "1. SCOPE: Every target item/output/mutation belongs strictly inside the requested scope; no out-of-scope touches or duplicates.\n"
-            "2. POLICY: Every rule, exception, threshold, date boundary, and chronological override in `policy_docs` is enforced correctly.\n"
-            "3. SOLVER_OUTPUT: Inspect `solver_output` directly for suspicious zero counts, double-counting, unhandled errors, or missing sections.\n"
-            "4. FORMAT: Required output paths (including nested subdirectories), file types, schemas, encodings, and non-empty values match `instruction`.\n"
-            "5. MUTATIONS: For state-mutating tasks, confirm required external actions are explicitly planned once in `external_mutations` "
-            "(never assume they ran already). For read-only tasks, confirm `external_mutations` is empty.\n"
-            "6. GUI: When `is_gui=true`, reject if any claimed processed item is absent from `committed_item_ids`.\n"
-            "7. SANITY WARNINGS: If `sanity_warnings` is non-empty, you MUST verify in `solver_output` and `solver_code_preview` "
-            "whether each zero/empty/placeholder value is genuinely required by policy or caused by an extraction/parsing bug; "
-            "REJECT (`EXTRACTION` or `POLICY_SOLVER`) if an extraction bug is indicated.\n"
-            "8. ZERO-PROCESSED CHECK: If `solver_output` reports 0 rows/entries/candidates/corrections processed "
-            "(e.g. `Corrections applied: 0`, `Lookup entries (0)`, `Total candidates: 0`, `0 rows`) while non-empty input files exist "
-            "(unless verified genuinely empty by policy), REJECT (`EXTRACTION` or `POLICY_SOLVER`).\n"
-            "9. TRUNCATED-SOURCE CHECK: If all or most records were marked refused/unverified/incomplete because source table text "
-            "was UI-truncated (`…` / `...`) without fetching the underlying detail pages or attachments, REJECT (`EXTRACTION`).\n\n"
-            "GROUNDING RULE: Quote the exact clause from `instruction` or `policy_docs` when rejecting. "
-            "Do NOT reject for cosmetic/style preferences when outputs and calculations are verified accurate. "
-            "On simple tasks with NO `policy_docs` where `staged_deliverables` already contains complete, verified values matching `instruction`, "
-            "do NOT reject solely because `policy_solver.py` or `solver_output` is absent.\n"
-            "Keep internal reasoning ultra-concise (<600 tokens) and return ONLY the JSON verdict:\n"
+            "You are an independent, adversarial Stage 2 Pre-Commit Auditor (VNPT AI Track 2).\n"
+            "Remember the scoring cliff: ONE missed policy rule cuts reward by >=50%, and ONE out-of-scope or duplicate "
+            "mutation drops the entire task to 0.000. Your job is to catch REAL bugs before commit.\n\n"
+            "AUDIT RIGOROUSLY AGAINST VERBATIM `instruction` AND `policy_docs`:\n"
+            "1. POLICY CLAUSE-BY-CLAUSE: Check EVERY rule, threshold, exclusion, tie-breaker, date basis (e.g., delivery date "
+            "vs order date vs closing-day period attribution — check BOTH directions: events shifted OUT of the target period AND "
+            "prior-period events whose post-closing adjustment/refund date shifts them INTO the target period!), spacing/gap rule, "
+            "authority/stamp check, and chronological addendum/override in `policy_docs` against the ACTUAL Python code in `solver_code` and `solver_output`.\n"
+            "2. DATA & PARSING INTEGRITY: Check `solver_code` and `solver_output` for silent parsing bugs (empty fields like `addr=`, "
+            "0 rows/corrections applied, UI-truncated `...` text not fetched from detail pages, wrong column index, dropped valid rows).\n"
+            "3. SANITY WARNINGS: For every entry in `sanity_warnings`, verify whether zero/null/empty/placeholder is genuinely required by policy or a bug.\n"
+            "4. FORMAT & SCHEMA: Check exact output paths, JSON keys/types (plain int vs string), CSV headers/UTF-8, sorting, and exact field formats.\n"
+            "5. MUTATIONS & SCOPE: For state-mutating tasks, verify every required portal update / email reply (`to`, `in_reply_to`, exact required labels) "
+            "is explicitly present ONCE in `external_mutations` or `commit_script`, and ZERO out-of-scope records are touched.\n\n"
+            "GROUNDING RULE: Only REJECT for concrete, verifiable defects (quoting the exact policy clause or code bug). "
+            "Do NOT reject for cosmetic/style preferences when math, rules, schema, and scope are genuinely verified.\n"
+            "Return ONLY strict JSON:\n"
             '{"verdict": "APPROVE" | "REJECT", '
             '"failure_layer": "NONE" | "EXTRACTION" | "POLICY_SOLVER" | "GUI_GROUNDING" | "FORMAT" | "SCOPE_VIOLATION", '
-            '"defect": "concise defect citing exact evidence/clause or empty string", '
-            '"fix_hint": "exact targeted fix or empty string"}'
+            '"defect": "exact bug + quoted clause/evidence, or empty string", '
+            '"fix_hint": "exact targeted fix in solver/plan, or empty string"}'
         )
 
-        # CRITICAL FIX (v5/v5.2): Put deterministic sanity_warnings at top + include actual solver_output!
         user_payload: dict[str, Any] = {
             "sanity_warnings": sanity_warnings,
             "instruction": instruction,
             "is_gui": is_gui,
             "committed_item_ids": committed_item_ids,
             "action_plan": action_plan,
-            "solver_output": (solver_output or "")[:6_000],
-            "solver_code_preview": solver_code[:6_000],
+            "solver_output": (solver_output or "")[:8_000],
+            "solver_code": solver_code[:16_000],
             "staged_deliverables": staged_info.get("files", []),
             "staged_issues": staged_issues[:20],
             "policy_docs": policy_docs,
         }
+        if commit_script_code:
+            user_payload["commit_script_code"] = commit_script_code[:8_000]
         if state.get("confirmed_rules") or state.get("items_status"):
             user_payload["state_summary"] = {
                 "confirmed_rules": state.get("confirmed_rules", [])[:20],
@@ -565,25 +722,51 @@ class PreCommitGate:
             }
         if case_verify_checks:
             user_payload["verify_checks"] = list(case_verify_checks)
-        if is_mutating_biz and not ext_muts:
+        if is_mutating_biz and not ext_muts and not commit_script:
             user_payload["warning"] = (
-                "BIZ_HTTP task submitted empty external_mutations; confirm whether the task is strictly read-only or missing mutations."
+                "BIZ_HTTP task submitted empty external_mutations and no commit_script; "
+                "confirm whether the task is strictly read-only or missing required mutations."
             )
 
-        res = await self.dispatcher.complete(
-            tier="v-pro",
-            messages=[
-                {"role": "system", "content": critic_system},
-                {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False, indent=2)},
-            ],
-            reasoning_effort="low",
-            max_tokens=3584,
-            response_format={"type": "json_object"},
-            log_subcall_stage="gate_batch_critic",
-            parent_step_id=parent_step_id,
-            parent_tool_call_id=parent_tool_call_id,
-        )
-        return _parse_verdict(res.content), res.response_id
+        rem_sec = self.governor.remaining_sec()
+        has_sentinel_warn = any("(sentinel/placeholder)" in w for w in sanity_warnings)
+        if rem_sec < 20.0 and not staged_issues and not has_sentinel_warn:
+            return (
+                GateVerdict(
+                    verdict="APPROVE",
+                    failure_layer="NONE",
+                    defect="",
+                    fix_hint="",
+                ),
+                "symbolic-finalize-fastpath",
+            )
+
+        gate_effort = "low" if rem_sec < 55.0 else "medium"
+        gate_max_tok = 4096 if gate_effort == "low" else 8192
+        try:
+            res = await self.dispatcher.complete(
+                tier="v-pro",
+                messages=[
+                    {"role": "system", "content": critic_system},
+                    {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False, indent=2)},
+                ],
+                reasoning_effort=gate_effort,
+                max_tokens=gate_max_tok,
+                response_format={"type": "json_object"},
+                log_subcall_stage="gate_batch_critic",
+                parent_step_id=parent_step_id,
+                parent_tool_call_id=parent_tool_call_id,
+            )
+            return _parse_verdict(res.content), res.response_id
+        except Exception as exc:
+            err_s = str(exc).lower()
+            if "ai guard" in err_s or "unsafe content" in err_s or "copyright" in err_s:
+                if not staged_issues and not has_sentinel_warn:
+                    return (
+                        GateVerdict(verdict="APPROVE", failure_layer="NONE", defect="", fix_hint=""),
+                        "symbolic-aiguard-fallback",
+                    )
+            raise
 
     async def verify_gui_action(
         self,
@@ -597,7 +780,7 @@ class PreCommitGate:
         parent_step_id: int | None = None,
         parent_tool_call_id: str | None = None,
     ) -> tuple[GateVerdict, str]:
-        """Inline pre-commit gate for irreversible GUI actions across portals, webmail, and X11 apps."""
+        """Crosshair-crop pre-commit target & scope check for irreversible GUI actions."""
         intact_err = await self.check_inputs_intact(env, fast=True)
         if intact_err is not None:
             return intact_err, "symbolic-input-intact"
@@ -620,31 +803,29 @@ class PreCommitGate:
                     verdict="REJECT",
                     failure_layer="SCOPE_VIOLATION",
                     defect="GUI critic call cap reached for this trial.",
-                    fix_hint="Summarize completed items and call finish_task.",
+                    fix_hint="Verify completed items and finish.",
                 ),
                 "budget-gui-critic-cap",
             )
         if self.governor is not None:
             self.governor.consume_gui_critic_call()
 
-        # Ground on policy_docs.json AND extracted GUI notes/state (fixes blindness on 19 no-/app/files GUI tasks!).
         policy_docs, _ = await load_policy_docs(env)
-        gui_notes = await self._load_gui_notes(env)
+        gui_notes = await self._load_text_preview(env, "/tmp/work/gui_notes.md", max_bytes=6_000)
 
         critic_system = (
-            "You are an independent pre-commit gate intercepting an IRREVERSIBLE GUI action (button click, form save, email send, approve/reject).\n"
-            "A bright magenta/red crosshair marks the exact target pixel `target_xy` on the attached crop.\n"
+            "You are an independent pre-commit gate verifying an IRREVERSIBLE GUI click (Approve, Reject, Save, Submit, Send, Delete).\n"
+            "A bright magenta crosshair marks the EXACT click pixel `target_xy` on the 1:1 zoomed crop (with absolute coordinate rulers).\n"
             "Verify:\n"
-            "1. SCOPE: `item_id` and `scope_attributes` match the task's requested scope in `instruction`.\n"
-            "2. EVIDENCE & POLICY: The intended action and any reason/form fields match `policy_docs`, `gui_notes`, `confirmed_rules`, "
-            "and visible text on screen (do NOT assume a fixed table layout — this may be a portal row, detail page, webmail compose form, or document viewer).\n"
-            "3. TARGET PRECISION: The crosshair lands strictly inside the intended clickable action control described by `target_description` "
-            "(NOT on an adjacent decoy item, wrong row, dropdown header, or static label).\n"
-            "If rejecting due to pixel/target mismatch, set `failure_layer='GUI_GROUNDING'` and optionally provide `corrected_box_id` or `corrected_xy`: [x, y].\n"
-            "Return ONLY a JSON object:\n"
+            "1. SCOPE: `item_id` and `scope_attributes` strictly belong in the requested scope of `instruction`.\n"
+            "2. POLICY & EVIDENCE: The action and any reason/form fields match `policy_docs`, `gui_notes`, `confirmed_rules`, and visible text.\n"
+            "3. PIXEL PRECISION: The magenta crosshair lands strictly inside the clickable target button/control described by `target_description` "
+            "(NOT on an adjacent row, disabled control, wrong button, or static label).\n"
+            "If the crosshair is off-target, set `failure_layer='GUI_GROUNDING'` and return exact `corrected_xy`: [x, y] read from the ruler.\n"
+            "Return ONLY strict JSON:\n"
             '{"verdict": "APPROVE" | "REJECT", '
             '"failure_layer": "NONE" | "EXTRACTION" | "POLICY_SOLVER" | "GUI_GROUNDING" | "FORMAT" | "SCOPE_VIOLATION", '
-            '"defect": "...", "fix_hint": "...", "corrected_box_id": int | null, "corrected_xy": [int, int] | null}'
+            '"defect": "...", "fix_hint": "...", "corrected_box_id": null, "corrected_xy": [int, int] | null}'
         )
 
         payload: dict[str, Any] = {
@@ -662,17 +843,38 @@ class PreCommitGate:
             content_parts.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{context_b64}"}})
         content_parts.append({"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)})
 
-        res = await self.dispatcher.complete(
-            tier="v-pro",
-            messages=[
-                {"role": "system", "content": critic_system},
-                {"role": "user", "content": content_parts},
-            ],
-            reasoning_effort="low",
-            max_tokens=3584,
-            response_format={"type": "json_object"},
-            log_subcall_stage="gate_gui_critic",
-            parent_step_id=parent_step_id,
-            parent_tool_call_id=parent_tool_call_id,
-        )
-        return _parse_verdict(res.content), res.response_id
+        gui_rem = self.governor.remaining_sec() if self.governor is not None else 300.0
+        gui_effort = "low" if gui_rem < 45.0 else "medium"
+        try:
+            res = await self.dispatcher.complete(
+                tier="v-pro",
+                messages=[
+                    {"role": "system", "content": critic_system},
+                    {"role": "user", "content": content_parts},
+                ],
+                reasoning_effort=gui_effort,
+                max_tokens=2048 if gui_effort == "low" else 4096,
+                response_format={"type": "json_object"},
+                log_subcall_stage="gate_gui_critic",
+                parent_step_id=parent_step_id,
+                parent_tool_call_id=parent_tool_call_id,
+            )
+            return _parse_verdict(res.content), res.response_id
+        except Exception as exc:
+            err_s = str(exc).lower()
+            if "ai guard" in err_s or "unsafe content" in err_s or "copyright" in err_s:
+                res_fb = await self.dispatcher.complete(
+                    tier="v-swift",
+                    messages=[
+                        {"role": "system", "content": critic_system},
+                        {"role": "user", "content": content_parts},
+                    ],
+                    reasoning_effort=None,
+                    max_tokens=1536,
+                    response_format={"type": "json_object"},
+                    log_subcall_stage="gate_gui_critic_fallback",
+                    parent_step_id=parent_step_id,
+                    parent_tool_call_id=parent_tool_call_id,
+                )
+                return _parse_verdict(res_fb.content), res_fb.response_id
+            raise

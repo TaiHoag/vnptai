@@ -25,7 +25,6 @@ from vnpt_harness.stages.post_audit import (
     run_post_audit,
 )
 from vnpt_harness.stages.prober import EnvManifest, run_prober
-from vnpt_harness.stages.solver_compiler import PolicySolverCompiler
 from vnpt_harness.stages.verifier_gate import (
     GateVerdict,
     PreCommitGate,
@@ -54,25 +53,6 @@ class TestStagesAndAgent(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.agent = VNPTTrack2Agent(logs_dir="/tmp/vnpt_test_logs", model_name="openai/v-swift")
-
-    async def test_solver_compiler_blocks_outbound_post_before_exec(self) -> None:
-        bad_script = "import requests\nrequests.post('http://mail.local:8080/mail/send', json={'to': 'a'})\n"
-        disp = SimpleNamespace(complete=AsyncMock(return_value=_disp_result(bad_script)))
-        gov = BudgetAndTimeGovernor()
-        compiler = PolicySolverCompiler(disp, gov)
-        env = SimpleNamespace(exec=AsyncMock(return_value=SimpleNamespace(return_code=0, stdout="{}", stderr="")), upload_file=AsyncMock())
-        _, out, rc, _ = await compiler.compile_policy_solver(
-            env=env,
-            instruction="Reply to mail",
-            task_summary="Plan mail replies",
-            input_dirs=["/app/files"],
-        )
-        self.assertEqual(rc, 1)
-        self.assertIn("BLOCKED", out)
-        # Never uploaded or executed the mutating solver script!
-        env.upload_file.assert_not_called()
-        # Bounded to max 2 v-pro calls.
-        self.assertLessEqual(disp.complete.call_count, 2)
 
     async def test_verifier_gate_passes_solver_output_and_fails_closed(self) -> None:
         captured: dict = {}
@@ -254,9 +234,9 @@ class TestStagesAndAgent(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(false_rejects, 0)
         self.assertEqual(caught, len(seeded_neg))
 
-    def test_v53_version(self) -> None:
-        self.assertEqual(__version__, "5.4.0")
-        self.assertEqual(self.agent.version(), "5.4.0")
+    def test_v6_version(self) -> None:
+        self.assertEqual(__version__, "6.0.0")
+        self.assertEqual(self.agent.version(), "6.0.0")
 
     async def test_prober_populates_portal_map_end_to_end(self) -> None:
         portal_entries = [
@@ -291,44 +271,7 @@ class TestStagesAndAgent(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Orders Portal", rendered)
         self.assertIn("http://shop.local:8080/refunds", rendered)
 
-    async def test_solver_compiler_v540_uses_low_effort_8192_and_xlsx_rules(self) -> None:
-        seen_calls: list[dict] = []
-        responses = [
-            _disp_result("def broken(:\n    pass\n", resp_id="r1"),  # syntax error triggers Call #2
-            _disp_result("print('ok')\n", resp_id="r2"),
-        ]
-
-        async def _fake_complete(**kwargs):
-            seen_calls.append(kwargs)
-            return responses[len(seen_calls) - 1]
-
-        disp = SimpleNamespace(complete=_fake_complete)
-        gov = BudgetAndTimeGovernor()
-        compiler = PolicySolverCompiler(disp, gov)
-        env = SimpleNamespace(
-            exec=AsyncMock(return_value=SimpleNamespace(return_code=0, stdout="ok\n", stderr="")),
-            upload_file=AsyncMock(),
-        )
-        _, _, rc, _ = await compiler.compile_policy_solver(
-            env=env,
-            instruction="Compute complex rules",
-            task_summary="Multi-rule policy",
-            input_dirs=["/app/files"],
-        )
-        self.assertEqual(rc, 0)
-        self.assertEqual(len(seen_calls), 2)
-        self.assertEqual(seen_calls[0]["log_subcall_stage"], "policy_compile")
-        self.assertEqual(seen_calls[0]["reasoning_effort"], "low")
-        self.assertEqual(seen_calls[0]["max_tokens"], 8192)
-        sys_txt = seen_calls[0]["messages"][0]["content"]
-        self.assertIn("/tmp/work/extract.py xlsx-patch <src> <dst> --updates-file <json>", sys_txt)
-        self.assertIn("SELF-CHECK ASSERTIONS", sys_txt)
-        self.assertIn('row["cols"]', sys_txt)
-        self.assertEqual(seen_calls[1]["log_subcall_stage"], "policy_compile_fix")
-        self.assertEqual(seen_calls[1]["reasoning_effort"], "low")
-        self.assertEqual(seen_calls[1]["max_tokens"], 8192)
-
-    async def test_verifier_gate_v531_always_uses_vpro_3584_and_prompt_rules(self) -> None:
+    async def test_verifier_gate_v6_uses_vpro_medium_8192(self) -> None:
         batch_calls: list[dict] = []
         gui_calls: list[dict] = []
 
@@ -363,17 +306,16 @@ class TestStagesAndAgent(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(v_simple.verdict, "APPROVE")
         self.assertEqual(len(batch_calls), 1)
         self.assertEqual(batch_calls[0]["tier"], "v-pro")
-        self.assertEqual(batch_calls[0]["reasoning_effort"], "low")
-        self.assertEqual(batch_calls[0]["max_tokens"], 3584)
+        self.assertEqual(batch_calls[0]["reasoning_effort"], "medium")
+        self.assertEqual(batch_calls[0]["max_tokens"], 8192)
         self.assertEqual(gate.last_staged_hashes, {"out.json": "abc"})
         sys_msg = batch_calls[0]["messages"][0]["content"]
-        self.assertIn("<600 tokens", sys_msg)
-        self.assertIn("NO `policy_docs`", sys_msg)
+        self.assertIn("POLICY CLAUSE-BY-CLAUSE", sys_msg)
         self.assertIn("sanity_warnings", sys_msg)
         user_payload = json.loads(batch_calls[0]["messages"][1]["content"])
         self.assertEqual(list(user_payload.keys())[0], "sanity_warnings")
 
-        # 2. Policy-governed plan uses v-pro with reasoning_effort="low", max_tokens=3584, solver_code_preview <= 6000c.
+        # 2. Policy-governed plan uses v-pro with reasoning_effort="medium", max_tokens=8192, solver_code <= 16000c.
         async def _fake_exec_policy(cmd, timeout_sec=30):
             if "audit.py --inputs-only" in cmd:
                 return SimpleNamespace(return_code=0, stdout='{"input_intact_ok": true, "issues": []}', stderr="")
@@ -381,8 +323,8 @@ class TestStagesAndAgent(unittest.IsolatedAsyncioTestCase):
                 return SimpleNamespace(return_code=0, stdout='{"ok": true, "files": [{"rel": "out.json", "size": 20, "sha256": "def"}], "issues": []}', stderr="")
             if "policy_docs.json" in cmd:
                 return SimpleNamespace(return_code=0, stdout='{"policy.pdf": {"text": "Rule 1"}}', stderr="")
-            if "policy_solver.py" in cmd:
-                return SimpleNamespace(return_code=0, stdout="x = 1\n" * 1500, stderr="")
+            if "solver.py" in cmd:
+                return SimpleNamespace(return_code=0, stdout="x = 1\n" * 3500, stderr="")
             return SimpleNamespace(return_code=0, stdout="", stderr="")
 
         v_policy, _ = await gate.verify_batch_plan(
@@ -394,12 +336,12 @@ class TestStagesAndAgent(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(v_policy.verdict, "APPROVE")
         self.assertEqual(len(batch_calls), 2)
         self.assertEqual(batch_calls[1]["tier"], "v-pro")
-        self.assertEqual(batch_calls[1]["reasoning_effort"], "low")
-        self.assertEqual(batch_calls[1]["max_tokens"], 3584)
+        self.assertEqual(batch_calls[1]["reasoning_effort"], "medium")
+        self.assertEqual(batch_calls[1]["max_tokens"], 8192)
         policy_payload = json.loads(batch_calls[1]["messages"][1]["content"])
-        self.assertLessEqual(len(policy_payload["solver_code_preview"]), 6000)
+        self.assertLessEqual(len(policy_payload["solver_code"]), 16000)
 
-        # 3. GUI critic keeps v-pro, reasoning_effort="low", max_tokens=3584.
+        # 3. GUI critic uses v-pro, reasoning_effort="medium", max_tokens=4096.
         v_gui, _ = await gate.verify_gui_action(
             env=env_simple,
             instruction="Approve row 1",
@@ -408,8 +350,8 @@ class TestStagesAndAgent(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(v_gui.verdict, "APPROVE")
         self.assertEqual(len(gui_calls), 1)
-        self.assertEqual(gui_calls[0]["max_tokens"], 3584)
-        self.assertEqual(gui_calls[0]["reasoning_effort"], "low")
+        self.assertEqual(gui_calls[0]["max_tokens"], 4096)
+        self.assertEqual(gui_calls[0]["reasoning_effort"], "medium")
 
     async def test_verifier_gate_v52_sanity_warnings_detection_and_injection(self) -> None:
         staged_json = json.dumps(
@@ -527,13 +469,13 @@ class TestStagesAndAgent(unittest.IsolatedAsyncioTestCase):
             box="", page=1, use_pro=True, memory=mem,
         )
         self.assertEqual(len(vision_calls), 2)
-        self.assertEqual(vision_calls[0]["tier"], "v-flash")
-        self.assertEqual(vision_calls[0]["max_tokens"], 1024)
+        self.assertEqual(vision_calls[0]["tier"], "v-swift")
+        self.assertEqual(vision_calls[0]["max_tokens"], 1536)
         self.assertIn("concise structured extraction", vision_calls[0]["messages"][0]["content"])
         self.assertEqual(vision_calls[1]["tier"], "v-pro")
-        self.assertEqual(vision_calls[1]["max_tokens"], 2048)
+        self.assertEqual(vision_calls[1]["reasoning_effort"], "medium")
+        self.assertEqual(vision_calls[1]["max_tokens"], 8192)
 
-        # submit_action_plan REJECT (POLICY_SOLVER) in readonly mode keeps next_compiler_effort == "medium".
         gov = BudgetAndTimeGovernor()
         router = DecisionRouter(governor=gov)
         gate = SimpleNamespace(
@@ -547,7 +489,7 @@ class TestStagesAndAgent(unittest.IsolatedAsyncioTestCase):
         ls = _LoopState(
             instruction="Compute net sales",
             manifest=manifest,
-            route=RouteDecision(needs_upfront_policy=True, compiler_effort="medium"),
+            route=RouteDecision(compiler_effort="medium"),
             input_write_re=re.compile(r"(?!)"),
             case_verify_checks=[],
         )
@@ -562,13 +504,12 @@ class TestStagesAndAgent(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(outcome.had_error)
         self.assertEqual(ls.commit_mode, "readonly")
-        self.assertEqual(ls.next_compiler_effort, "low")
         self.assertIsNotNone(ls.active_recovery)
         assert ls.active_recovery is not None
         self.assertEqual(ls.active_recovery.action, "REPLAN_POLICY")
         self.assertEqual(ls.active_recovery.target_tier, "v-pro")
         self.assertFalse(ls.active_recovery.enable_thinking)
-        self.assertEqual(ls.active_recovery.reasoning_effort, "low")
+        self.assertEqual(ls.active_recovery.reasoning_effort, "medium")
 
     async def test_agent_v51_main_loop_max_tokens_and_no_vpro(self) -> None:
         import tempfile
@@ -649,15 +590,15 @@ class TestStagesAndAgent(unittest.IsolatedAsyncioTestCase):
                 await agent.run("Test instruction", fake_env, ctx)
 
         self.assertEqual(len(loop_calls), 2)
-        # Turn 1: EASY task triage -> v-flash non-thinking, max_tokens=6144
-        self.assertEqual(loop_calls[0]["tier"], "v-flash")
+        # v6 Pro-First: Turn 1 and post-reject Turn 2 BOTH run on v-pro with medium reasoning!
+        self.assertEqual(loop_calls[0]["tier"], "v-pro")
         self.assertFalse(loop_calls[0]["enable_thinking"])
-        self.assertEqual(loop_calls[0]["max_tokens"], 6144)
-        # Turn 2: after POLICY_SOLVER gate REJECT -> capped v-pro rescue (max_tokens=3072, reasoning_effort="low")
+        self.assertEqual(loop_calls[0]["reasoning_effort"], "medium")
+        self.assertEqual(loop_calls[0]["max_tokens"], 16384)
         self.assertEqual(loop_calls[1]["tier"], "v-pro")
         self.assertFalse(loop_calls[1]["enable_thinking"])
-        self.assertEqual(loop_calls[1]["reasoning_effort"], "low")
-        self.assertEqual(loop_calls[1]["max_tokens"], 3072)
+        self.assertEqual(loop_calls[1]["reasoning_effort"], "medium")
+        self.assertEqual(loop_calls[1]["max_tokens"], 16384)
 
     async def test_agent_v52_inspect_image_auto_persists_and_caches(self) -> None:
         from unittest.mock import patch
@@ -744,7 +685,7 @@ class TestStagesAndAgent(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("998877", ls.last_solver_output)
 
-    async def test_v53_targeted_stage4_policy_solver_redirect(self) -> None:
+    async def test_v6_unified_solver_writes_allowed_without_stage4_redirect(self) -> None:
         import re
         from unittest.mock import patch
         from vnpt_harness.agent import _LoopState
@@ -759,73 +700,22 @@ class TestStagesAndAgent(unittest.IsolatedAsyncioTestCase):
         ls = _LoopState(
             instruction="Apply policy rules",
             manifest=EnvManifest(topology="CLI_DATA", input_dirs=["/app/files"]),
-            route=RouteDecision(needs_upfront_policy=True),
+            route=RouteDecision(),
             input_write_re=re.compile(r"(?!)"),
             case_verify_checks=[],
         )
 
         with patch("vnpt_harness.agent.upload_text", AsyncMock()):
-            # 1. Extraction script writing to /tmp/work/extracted/ is ALLOWED before compile_policy_solver.
-            ok_extract = await agent._exec_file_tool(
+            ok_solver = await agent._exec_file_tool(
                 env=env, memory=mem, governor=gov, ls=ls, fn_name="write_file",
                 args={
-                    "path": "/tmp/work/fetch_orders.py",
-                    "content": "with open('/tmp/work/extracted/orders.json', 'w') as f:\n    f.write('[]')\n",
+                    "path": "/tmp/work/solver.py",
+                    "content": "with open('/tmp/work/staged_output/answer.json', 'w') as f:\n    f.write('{\"total\": 42}')\n",
                 },
             )
-            self.assertFalse(ok_extract.guard_blocked)
-            self.assertFalse(ok_extract.had_error)
-
-            ok_shell = await agent._exec_shell_tool(
-                env=env, memory=mem, governor=gov, ls=ls,
-                cmd="python3 /tmp/work/fetch_orders.py",
-            )
-            self.assertFalse(ok_shell.guard_blocked)
-
-            # 2. Direct /tmp/work/staged_output/ writes, *policy_solver*.py writes, and scripts staging outputs are REDIRECTED
-            #    (at most ONCE per trial via ls.stage4_redirected!).
-            for fn_args in (
-                {"path": "/tmp/work/staged_output/answer.json", "content": '{"total": 1}'},
-                {"path": "/tmp/work/policy_solver.py", "content": "print('handwritten')\n"},
-                {
-                    "path": "/tmp/work/solve.py",
-                    "content": "with open('/tmp/work/staged_output/answer.json', 'w') as f:\n    f.write('{}')\n",
-                },
-            ):
-                ls.stage4_redirected = False
-                blocked = await agent._exec_file_tool(
-                    env=env, memory=mem, governor=gov, ls=ls, fn_name="write_file", args=fn_args,
-                )
-                self.assertTrue(blocked.guard_blocked, msg=f"Expected redirect for {fn_args['path']}")
-                self.assertIn("compile_policy_solver", blocked.obs)
-                self.assertTrue(ls.stage4_redirected)
-
-            # Second staged write without resetting ls.stage4_redirected is ALLOWED (at-most-once redirect).
-            ok_second = await agent._exec_file_tool(
-                env=env, memory=mem, governor=gov, ls=ls, fn_name="write_file",
-                args={"path": "/tmp/work/staged_output/answer.json", "content": '{"total": 9}'},
-            )
-            self.assertFalse(ok_second.guard_blocked)
-            self.assertFalse(ok_second.had_error)
-
-            ls.stage4_redirected = False
-            sh_blocked = await agent._exec_shell_tool(
-                env=env, memory=mem, governor=gov, ls=ls,
-                cmd="cp /tmp/work/extracted/a.json /tmp/work/staged_output/a.json",
-            )
-            self.assertTrue(sh_blocked.guard_blocked)
-            self.assertIn("compile_policy_solver", sh_blocked.obs)
-            self.assertTrue(ls.stage4_redirected)
-
-            # 3. Once solver_compiled=True, staged_output edits are ALLOWED even when stage4_redirected=False.
-            ls.stage4_redirected = False
-            ls.solver_compiled = True
-            ok_after = await agent._exec_file_tool(
-                env=env, memory=mem, governor=gov, ls=ls, fn_name="write_file",
-                args={"path": "/tmp/work/staged_output/answer.json", "content": '{"total": 2}'},
-            )
-            self.assertFalse(ok_after.guard_blocked)
-            self.assertFalse(ok_after.had_error)
+            self.assertFalse(ok_solver.guard_blocked)
+            self.assertFalse(ok_solver.had_error)
+            self.assertEqual(ls.last_solver_path, "/tmp/work/solver.py")
 
     async def test_v53_vision_batch_returns_bounded_bookmarked_summary(self) -> None:
         from unittest.mock import patch
@@ -912,14 +802,12 @@ class TestStagesAndAgent(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(promoted_fail, [])
 
-    async def test_v53_post_audit_repair_vflash_capabilities_and_vswift_fallback(self) -> None:
+    async def test_v6_post_audit_repair_uses_vpro_medium(self) -> None:
         calls: list[dict] = []
 
         async def _fake_complete(**kwargs):
             calls.append(kwargs)
-            if kwargs["tier"] == "v-flash":
-                return _disp_result("not valid json at all", model="v-flash")
-            return _disp_result('{"command": "cp /tmp/work/staged_output/a.json /app/output/a.json", "summary": "copied"}', model="v-swift")
+            return _disp_result('{"command": "cp /tmp/work/staged_output/a.json /app/output/a.json", "summary": "copied"}', model="v-pro")
 
         async def _fake_exec(cmd, timeout_sec=30):
             if "/tmp/work/extracted" in cmd:
@@ -938,7 +826,7 @@ class TestStagesAndAgent(unittest.IsolatedAsyncioTestCase):
             env=env,
             dispatcher=disp,
             governor=gov,
-            instruction="Output a.json",
+            instruction="Output /app/output/a.json",
             audit_report=report,
             input_dirs=["/app/files"],
             capabilities={"python_modules": {"openpyxl": False}, "commands": {"pdftotext": True}},
@@ -946,85 +834,9 @@ class TestStagesAndAgent(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ok)
         self.assertTrue(new_rep.passed)
         self.assertEqual(note, "copied")
-        self.assertEqual([c["tier"] for c in calls], ["v-flash", "v-swift"])
-        self.assertEqual(calls[0]["max_tokens"], 3072)
-        self.assertEqual(calls[1]["max_tokens"], 3072)
-        payload = json.loads(calls[0]["messages"][1]["content"])
-        self.assertEqual(payload["environment_capabilities"]["python_modules"]["openpyxl"], False)
-        self.assertEqual(payload["extracted_files"][0]["path"], "/tmp/work/extracted/raw.json")
-        self.assertEqual(payload["staged_files"][0]["path"], "/tmp/work/staged_output/a.json")
-
-    async def test_v531_solver_compiler_preflight_rejects_missing_and_bookmark_paths_zero_llm(self) -> None:
-        import re
-        from vnpt_harness.agent import _LoopState
-
-        disp = SimpleNamespace(complete=AsyncMock())
-        gov = BudgetAndTimeGovernor()
-        compiler = PolicySolverCompiler(disp, gov)
-
-        # 1. Missing extracted path fails fast with 0 LLM calls and lists actual /tmp/work/extracted/ files.
-        env_missing = SimpleNamespace(
-            exec=AsyncMock(
-                return_value=SimpleNamespace(
-                    return_code=0,
-                    stdout=json.dumps({
-                        "missing": ["/tmp/work/extracted/nonexistent.json"],
-                        "available_extracted": ["/tmp/work/extracted/orders.json"],
-                    }),
-                    stderr="",
-                )
-            ),
-            upload_file=AsyncMock(),
-        )
-        _, out_m, rc_m, rid_m = await compiler.compile_policy_solver(
-            env=env_missing,
-            instruction="Compute totals",
-            task_summary="Sum orders",
-            extracted_data_paths=["/tmp/work/extracted/nonexistent.json"],
-        )
-        self.assertEqual(rc_m, 1)
-        self.assertEqual(rid_m, "preflight-error")
-        self.assertIn("PREFLIGHT_ERROR", out_m)
-        self.assertIn("/tmp/work/extracted/orders.json", out_m)
-        disp.complete.assert_not_called()
-
-        # 2. Bookmark dump path fails fast with 0 LLM calls, and _exec_compile_tool keeps ls.solver_compiled=False.
-        env_bm = SimpleNamespace(
-            exec=AsyncMock(
-                return_value=SimpleNamespace(
-                    return_code=0,
-                    stdout=json.dumps({
-                        "missing": [],
-                        "available_extracted": ["/tmp/work/extracted/orders.json"],
-                    }),
-                    stderr="",
-                )
-            ),
-            upload_file=AsyncMock(),
-        )
-        mem = MemoryAndLivelockPlane()
-        ls = _LoopState(
-            instruction="Compute totals",
-            manifest=EnvManifest(topology="CLI_DATA", input_dirs=["/app/files"]),
-            route=RouteDecision(needs_upfront_policy=True),
-            input_write_re=re.compile(r"(?!)"),
-            case_verify_checks=[],
-        )
-        outcome = await self.agent._exec_compile_tool(
-            env=env_bm,
-            compiler=compiler,
-            governor=gov,
-            memory=mem,
-            ls=ls,
-            args={
-                "task_summary": "Sum orders",
-                "extracted_data_paths": ["/tmp/work/bookmarks/obs_001.txt"],
-            },
-        )
-        self.assertTrue(outcome.had_error)
-        self.assertIn("Bookmark dump path", outcome.obs)
-        self.assertFalse(ls.solver_compiled)
-        disp.complete.assert_not_called()
+        self.assertEqual([c["tier"] for c in calls], ["v-pro"])
+        self.assertEqual(calls[0]["reasoning_effort"], "medium")
+        self.assertEqual(calls[0]["max_tokens"], 4096)
 
     async def test_v531_shell_readonly_write_invalidates_tmp_read_cache_but_preserves_inputs(self) -> None:
         import re
@@ -1120,45 +932,10 @@ class TestStagesAndAgent(unittest.IsolatedAsyncioTestCase):
             state={},
             action_plan={"outputs": [{"path": "/app/output/a.json"}], "external_mutations": []},
         )
-        self.assertIn("ZERO-PROCESSED CHECK", captured_sys[0])
-        self.assertIn("TRUNCATED-SOURCE CHECK", captured_sys[0])
+        self.assertIn("POLICY CLAUSE-BY-CLAUSE", captured_sys[0])
+        self.assertIn("DATA & PARSING INTEGRITY", captured_sys[0])
 
-    async def test_v540_solver_compiler_auto_discovers_workspace_files(self) -> None:
-        introspect_cmds: list[str] = []
-
-        async def _fake_exec(cmd, timeout_sec=30):
-            if "introspect-schemas" in cmd:
-                introspect_cmds.append(cmd)
-                return SimpleNamespace(return_code=0, stdout='{"ok": true, "schemas": []}', stderr="")
-            if "policy_docs.json" in cmd:
-                return SimpleNamespace(return_code=0, stdout="{}", stderr="")
-            if "ext_ok" in cmd:
-                return SimpleNamespace(
-                    return_code=0,
-                    stdout=json.dumps({
-                        "extracted": ["/tmp/work/extracted/auto_notice.pdf"],
-                        "inputs": ["/app/files/corrections.csv"],
-                    }),
-                    stderr="",
-                )
-            return SimpleNamespace(return_code=0, stdout="ok\n", stderr="")
-
-        disp = SimpleNamespace(complete=AsyncMock(return_value=_disp_result("print('ok')\n")))
-        compiler = PolicySolverCompiler(disp, BudgetAndTimeGovernor())
-        env = SimpleNamespace(exec=_fake_exec, upload_file=AsyncMock())
-        _, _, rc, _ = await compiler.compile_policy_solver(
-            env=env,
-            instruction="Compute totals",
-            task_summary="Use all files",
-            extracted_data_paths=[],
-            input_dirs=["/app/files"],
-        )
-        self.assertEqual(rc, 0)
-        self.assertEqual(len(introspect_cmds), 1)
-        self.assertIn("/tmp/work/extracted/auto_notice.pdf", introspect_cmds[0])
-        self.assertIn("/app/files/corrections.csv", introspect_cmds[0])
-
-    async def test_v540_agent_xlsx_hack_guard_semantic_zero_warning_and_window_turns_14(self) -> None:
+    async def test_v6_agent_xlsx_hack_guard_semantic_zero_warning_and_window_turns_12(self) -> None:
         import re
         import tempfile
         from pathlib import Path
@@ -1247,7 +1024,7 @@ class TestStagesAndAgent(unittest.IsolatedAsyncioTestCase):
                 patch("vnpt_harness.agent.verify_post_commit_readback", AsyncMock(side_effect=lambda env, **kw: kw["audit_report"])),
             ):
                 await a2.run("Simple task", SimpleNamespace(exec=AsyncMock(return_value=SimpleNamespace(return_code=0, stdout="", stderr="")), upload_file=AsyncMock()), AgentContext())
-        self.assertEqual(seen_windows, [14])
+        self.assertEqual(seen_windows, [12])
 
 
 if __name__ == "__main__":

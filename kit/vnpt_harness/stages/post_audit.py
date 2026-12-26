@@ -1,4 +1,4 @@
-"""Stage 6: Deterministic post-audit, recursive staged promotion, read-back, and bounded repair."""
+"""Stage 4 (v6.0): Honest deterministic post-audit, expected-path check, readback, and `v-pro` bounded repair."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from harbor.environments.base import BaseEnvironment
 from ..control_plane.budget import BudgetAndTimeGovernor
 from ..control_plane.container_io import exec_safe, upload_text
 from ..control_plane.dispatcher import ModelDispatcher
-from ..control_plane.guards import check_shell_command
+from ..control_plane.guards import check_shell_command, extract_expected_output_paths
 from ._json_utils import extract_first_json_object, extract_last_json_object
 from .verifier_gate import _detect_sanity_warnings
 
@@ -25,7 +25,7 @@ _AUTO_PROMOTE_DELIVERABLE_EXTS = frozenset({
     ".html", ".htm", ".png", ".jpg", ".jpeg", ".gz", ".zip", ".ics", ".eml",
 })
 _SCRATCH_BASENAME_RE = re.compile(
-    r"(?:^(?:action_plan|email_plan|email_responses|mutation_plan|debug|scratch|tmp)(?:\.[^.]+)?$"
+    r"(?:^(?:action_plan|commit_plan|commit_ledger|email_plan|email_responses|mutation_plan|debug|scratch|tmp)(?:\.[^.]+)?$"
     r"|_(?:plan|responses|debug|scratch|tmp)\.json$)",
     flags=re.I,
 )
@@ -60,8 +60,9 @@ async def run_post_audit(
     *,
     allow_empty_output: bool = False,
     require_cached_values: bool = False,
+    instruction: str = "",
 ) -> AuditReport:
-    """Execute /tmp/work/audit.py deterministically (fail-closed tri-state input_intact_ok)."""
+    """Execute /tmp/work/audit.py deterministically + verify explicitly named `/app/output/` paths."""
     flags = []
     if allow_empty_output:
         flags.append("--allow-empty-output")
@@ -86,12 +87,22 @@ async def run_post_audit(
         )
     intact_raw = data.get("input_intact_ok")
     intact: bool | None = intact_raw if isinstance(intact_raw, bool) else None
-    passed = bool(data.get("passed", False)) and (intact is True)
+    issues = list(data.get("issues", []))
+    out_files = list(data.get("output_files", []))
+
+    if instruction and not allow_empty_output:
+        expected = extract_expected_output_paths(instruction)
+        actual_paths = {str(f.get("path") or "").strip() for f in out_files if isinstance(f, dict)}
+        for ep in expected:
+            if ep not in actual_paths:
+                issues.append(f"MISSING_EXPECTED_OUTPUT: {ep}")
+
+    passed = bool(data.get("passed", False)) and (intact is True) and len(issues) == 0
     return AuditReport(
         passed=passed,
         input_intact_ok=intact,
-        issues=list(data.get("issues", [])),
-        output_files=list(data.get("output_files", [])),
+        issues=issues,
+        output_files=out_files,
     )
 
 
@@ -141,10 +152,9 @@ async def promote_staged_outputs_if_needed(
     rejected_hashes: dict[str, str] | None = None,
     block_sentinel_garbage: bool = True,
 ) -> list[dict[str, Any]]:
-    """Recursively promote staged deliverables (refusing stale rejected hashes, scratch files, and sentinel garbage)."""
+    """Promote Gate-approved staged deliverables ONLY when `/app/output/` is still empty."""
     if not allow_auto_promote:
         return []
-    # Only promote when /app/output/ is completely empty.
     try:
         chk = await env.exec(
             "python3 -c \"import pathlib; p=pathlib.Path('/app/output'); print('EMPTY' if not p.is_dir() or not any(p.rglob('*')) else 'NONEMPTY')\"",
@@ -190,7 +200,6 @@ async def promote_staged_outputs_if_needed(
             ext = str(finfo.get("ext") or posixpath.splitext(base)[1]).lower()
             sha = str(finfo.get("sha256") or "").strip()
 
-            # Refuse stale deliverables whose SHA-256 still matches a Gate-REJECTED snapshot.
             if rejected and sha:
                 if rejected.get(rel) == sha or rejected.get(base) == sha:
                     continue
@@ -212,7 +221,6 @@ async def promote_staged_outputs_if_needed(
             return []
         effective_allowed = eligible_rels
     else:
-        # Fail-closed when rejected hashes exist but live staged files cannot be inspected.
         if rejected:
             return []
         if explicit_allowed is not None:
@@ -289,7 +297,7 @@ async def run_bounded_repair(
     allow_empty_output: bool = False,
     capabilities: dict[str, Any] | None = None,
 ) -> tuple[bool, AuditReport, str]:
-    """Single bounded Stage 6 repair carrying Attempt-1 failure context, capabilities, and extracted inventory."""
+    """Single bounded Stage 4 repair using `v-pro` (`medium`) strictly in `safe_output_only` mode."""
     if governor.remaining_sec() < 45.0:
         return False, audit_report, "skipped: insufficient remaining time"
     if audit_report.input_intact_ok is not True:
@@ -299,14 +307,14 @@ async def run_bounded_repair(
     staged_files = await _list_work_subdir_files(env, "/tmp/work/staged_output", limit=25)
 
     repair_system = (
-        "You are performing a SINGLE bounded Stage 6 post-audit repair.\n"
+        "You are performing a SINGLE bounded Stage 4 post-audit repair.\n"
         "You receive the exact Attempt-1 post-audit failure issues, output inventory, `environment_capabilities`, "
         "and existing `/tmp/work/extracted/` + `/tmp/work/staged_output/` files.\n"
-        "Return ONLY JSON: {\"command\": \"<safe shell/python command to fix /app/output/ from /tmp/work/ or read-only inputs>\", \"summary\": \"...\"}\n"
+        'Return ONLY JSON: {"command": "<safe shell/python command to fix /app/output/ from /tmp/work/ or read-only inputs>", "summary": "..."}\n'
         "HARD RULES:\n"
         "1. NEVER touch protected input directories or send HTTP POST/PUT/DELETE/mail requests.\n"
-        "2. Use ONLY libraries installed in `environment_capabilities` (prefer Python stdlib and `/tmp/work/extract.py`).\n"
-        "3. Use ONLY real data from `extracted_files`, `staged_files`, or read-only `input_dirs` — NEVER invent/mock data."
+        "2. Use ONLY installed packages or stdlib + `/tmp/work/extract.py`.\n"
+        "3. Use ONLY real computed data from `extracted_files`, `staged_files`, or read-only inputs — NEVER invent mock data."
     )
     user_payload = {
         "instruction": instruction,
@@ -323,40 +331,27 @@ async def run_bounded_repair(
         {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False, indent=2)},
     ]
 
-    parsed: dict[str, Any] = {}
-    last_err = ""
-    tiers_to_try = [("v-flash", "post_audit_repair"), ("v-swift", "post_audit_repair_fallback")]
-    for idx, (tier, subcall_stage) in enumerate(tiers_to_try):
-        if idx > 0 and governor.remaining_sec() < 40.0:
-            break
-        try:
-            res = await dispatcher.complete(
-                tier=tier,
-                messages=messages,
-                max_tokens=3072,
-                response_format={"type": "json_object"},
-                log_subcall_stage=subcall_stage,
-            )
-        except Exception as exc:
-            last_err = f"repair LLM error ({tier}): {type(exc).__name__}: {exc}"
-            continue
-        candidate = (
-            extract_first_json_object(res.content, predicate=lambda obj: "command" in obj)
-            or extract_last_json_object(res.content)
-            or {}
+    try:
+        res = await dispatcher.complete(
+            tier="v-pro",
+            messages=messages,
+            reasoning_effort="medium",
+            max_tokens=4096,
+            response_format={"type": "json_object"},
+            log_subcall_stage="post_audit_repair",
         )
-        if str(candidate.get("command") or "").strip():
-            parsed = candidate
-            break
-        last_err = f"repair ({tier}) returned invalid JSON or empty command"
+    except Exception as exc:
+        return False, audit_report, f"repair LLM error (v-pro): {type(exc).__name__}: {exc}"
 
-    if not parsed:
-        return False, audit_report, last_err or "repair returned invalid JSON"
+    parsed = (
+        extract_first_json_object(res.content, predicate=lambda obj: "command" in obj)
+        or extract_last_json_object(res.content)
+        or {}
+    )
     cmd = str(parsed.get("command") or "").strip()
     if not cmd:
-        return False, audit_report, "repair returned empty command"
+        return False, audit_report, "repair returned invalid JSON or empty command"
 
-    # Enforce safe_output_only: allows /app/output/ repairs while blocking input writes AND outbound HTTP/mail!
     guard_err = check_shell_command(
         cmd,
         commit_mode="safe_output_only",
@@ -368,9 +363,13 @@ async def run_bounded_repair(
         return False, audit_report, f"repair blocked by guard: {guard_err}"
 
     try:
-        await exec_safe(env, cmd, timeout_sec=35)
+        await exec_safe(env, cmd, timeout_sec=45)
     except Exception as exc:
         return False, audit_report, f"repair exec error: {type(exc).__name__}: {exc}"
 
-    new_report = await run_post_audit(env, allow_empty_output=allow_empty_output)
+    new_report = await run_post_audit(
+        env,
+        allow_empty_output=allow_empty_output,
+        instruction=instruction,
+    )
     return new_report.passed, new_report, str(parsed.get("summary") or "repair executed")

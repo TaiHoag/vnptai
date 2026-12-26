@@ -1,83 +1,56 @@
-# VNPT Track 2 Harness — branch `feat/vnpt-harness-v2`
+# VNPT Track 2 Harness v6.0 (`feat/vnpt-harness-v6`)
 
-Status as of 2026-12-24. This file describes what the branch does compared to `main`.
+Pro-First, accuracy- and consistency-centered autonomous agent harness for **VNPT AI Hackathon 2026 Track 2**, built as a Harbor `BaseAgent` (`VNPTTrack2Agent`, ATIF-v1.8, 100% stdlib inside containers).
 
-## Summary
+## Validation Summary (`v6.0.0`)
 
-| Item | State |
-|---|---|
-| Commit `67dbb07` "baseline improved harness pipeline, 6/6 1.0" | Pushed to `origin/feat/vnpt-harness-v2` |
-| Result reported in the commit | 1.0 on all 6 tasks in `tasks/examples/` (d1–d6) |
-| Size | 20 new files, about 4,900 lines (harness, skills, tests) |
-| Not yet committed (staged) | `AGENTS.md`, `GEMINI.md`, `.agents/hooks.json`, `.agents/hooks/block_env_team.py`: AI-agent rules and a PreToolUse hook that blocks any read of the team API-key file |
+| Benchmark | Result | Gate (`G`) | Avg Tokens / Trial | 100-Task Quota Proj | ATIF / Parity |
+|---|---|---:|---:|---:|---:|
+| Graded Examples `k=3` (`examples_v6_5_run1..3`) | **6/6 (1.000), 6/6 (1.000), 5/6 (0.878)** -> **17/18 (94.4%)**, **`pass^3 = 5/6 (83.3%)`**, **0.9593 mean reward** | **18/18 (100%)** | ~260K | ~25.3M (16.9% of 150M) | 18/18 OK |
+| Public GUI Pilot (`gui_pilot_v6` / `r2`, 4 `GUI_HTTP`+`GUI_X11` tasks) | 0 agent crashes; verified real `gui_act_commit` flows, Tk `clear_first`, `GUI_HTTP` isolation | E3 100% | ~350K | ~31–39M | 8/8 OK |
+| Public Hard Pilot (`public_pilot_v6` / `r2`, 8 Hard non-GUI tasks) | 0 agent crashes across all 7 task types & 4 topologies | E3 100% | ~287–359K | ~30.8M | 13/13 OK |
+| Tier-0 Unit & Replay Tests (`kit/tests/`) | **76/76 OK** (0 LLM tokens) | — | 0 | — | — |
 
-Run it with:
+## Architecture (`v6.0.0`)
 
-```bash
-track2 run -p tasks/examples/<task> --agent-import-path vnpt_harness.agent:VNPTTrack2Agent
-```
-
-## Architecture
-
-`VNPTTrack2Agent` ([agent.py](agent.py)) is a Harbor `BaseAgent` (`MODEL_CONNECTION = Terminus2.MODEL_CONNECTION`, `capabilities = AgentCapabilities(base_url=True, atif=True)`). It runs a 6-stage pipeline. A shared control plane handles budget, model routing, memory and logging across all stages.
+v6.0 replaces the v5 split-brain (`v-swift` main loop + `v-pro` compiler + `v-flash` commit) with a **4-stage Pro-First architecture**:
 
 ```mermaid
 flowchart TD
-    S1["Stage 1: Zero-LLM prober + choose up to 2 skills"] --> L
-    subgraph L["Stages 2-4: tool loop (max 60 steps)"]
-        R["Read-only phase: extract to /tmp/work, update_state, compile_and_test_policy"]
-        R --> P["submit_action_plan"]
+    S1["Stage 1: Zero-LLM Prober (E3 hashes, portal map, chronological policies, XLSX JSON)"] --> S2
+    subgraph S2["Stage 2: Unified v-pro Main Loop (read-only sandbox)"]
+        E["Batched extraction, parallel inspect_image, bounded batch_inspect_documents"]
+        E --> W["Write & run unified /tmp/work/solver.py -> /tmp/work/staged_output/"]
+        W --> P["submit_action_plan (outputs, policy_checklist, external_mutations / commit_script)"]
     end
-    P --> G{"Stage 5: Pre-Commit Gate"}
-    G -- REJECT --> R
-    G -- APPROVE --> C["Commit phase: run_shell_commit writes /app/output, applies approved mutations"]
-    C --> F["finish_task"]
-    F --> A["Stage 6: deterministic post-audit + up to 2 repair attempts"]
+    P --> G{"Stage 2 Pre-Commit Gate (Layer A deterministic + Layer B v-pro Policy Auditor)"}
+    G -- "REJECT (medium -> xhigh)" --> W
+    G -- "APPROVE" --> S3["Stage 3: Transactional Idempotent commit_exec.py (commit_ledger.json) + auto-relock"]
+    S3 --> S4["Stage 4: Post-Audit + HTTP Readback + Bounded v-pro Repair"]
 ```
 
-### Control plane (`control_plane/`)
+### Core Engineering Invariants
+1. **Pro-First Main Loop ([control_plane/router.py](control_plane/router.py)):** `v-pro` is always the main-loop brain with latency-aware `reasoning_effort` (`medium` on Turn 0, errors/recovery, visual synthesis, GUI visual turns, active mutations, and periodic checkpoints; `low` on rapid sequential shell/nav turns; `xhigh` on 2nd-retry hard policy recovery). `v-flash` is strictly banned from the main loop and commits, reserved only for stateless read-only leaf tools (`batch_inspect_documents`, `summarize_large_doc`).
+2. **Zero Truncations & Key-Wide RPM Pacing ([control_plane/dispatcher.py](control_plane/dispatcher.py)):** Accuracy-first `v-pro` `max_tokens` floors (`low>=12288`, `medium>=16384`, `xhigh>=20480`), auto-retry on truncated empty `write_file`/`run_shell` JSON, key-wide shared `idg_00000429` cooldown across all tiers, and `AI Guard` HTTP 400 fallback to `v-swift`.
+3. **Transactional Idempotent Commit ([container_pkg/commit_exec.py](container_pkg/commit_exec.py)):** On Gate `APPROVE`, the harness automatically promotes approved deliverables to `/app/output/` and executes HTTP/mail mutations or `commit_script` **at most once** keyed in `/tmp/work/commit_ledger.json` (treating HTTP 301/302/303 as committed without re-POSTing), then immediately relocks `commit_mode = "readonly"`.
+4. **2-Layer Pre-Commit Gate ([stages/verifier_gate.py](stages/verifier_gate.py)):** Layer A checks E3 input SHA-256 integrity, read-only contracts, duplicate idempotency keys, expected `/app/output/*` paths, staged sanity warnings, LibreOffice XLSX formula recalculation, and GUI `gui_scope_manifest` completion. Layer B runs an independent `v-pro` Policy Auditor against verbatim `policy_docs`, `solver_code`, and `solver_output` (including bidirectional closing-day / period-shift auditing).
+5. **Rebuilt Visual-Action GUI Engine ([container_pkg/gui_driver.py](container_pkg/gui_driver.py), [stages/gui_engine.py](stages/gui_engine.py)):** Crisp 50/100px ruler frames without occluding SoM blobs, direct `(x, y)` crosshair-verified `gui_act_commit`, universal Tk/GTK/Chromium `clear_first`, non-hanging `xclip` UTF-8 typing, `gui_scope_manifest` tracking, and `GUI_HTTP` isolation guidance.
+6. **Crash-Proof Container I/O & Wall-Clock Resilience ([control_plane/container_io.py](control_plane/container_io.py), [control_plane/budget.py](control_plane/budget.py)):** Timeout-guarded `upload_text` (15s fallback to chunked base64) and `exec_safe` (`rc=124`), `window_turns=12` memory with 54K pre-call guard, 3-turn `FINALIZE` wrap-up (`540s`–`575s`), safe late-trial timeout preservation, and bounded cumulative `batch_inspect_documents`.
 
-| Module | What it does |
-|---|---|
-| [governor.py](control_plane/governor.py) | Phases based on a 600 s wall clock: NORMAL, CONVERGE at 420 s, FINALIZE at 510 s, EMERGENCY_FLUSH at 570 s. Retry budgets: 2 gate, 2 grounding, 2 repair. Per-trial cap of 1.5M tokens. Usage is tracked per model and synced to `AgentContext`. |
-| [dispatcher.py](control_plane/dispatcher.py) | `AsyncOpenAI` dispatcher for the gateway, with 3 tiers (`v-flash`, `v-swift`, `v-pro`) mapped from `VNPTAI_MODELS`. Always sends `stream: false`. `v-pro` accepts `reasoning_effort` (low, medium or xhigh). The other tiers enable thinking through `chat_template_kwargs`. Detects context overflow and parameter errors and maps them to typed errors. |
-| [memory.py](control_plane/memory.py) | Builds 3-zone context: system prompt, a pinned task/manifest block, and a sliding window of 8 turns that shrinks on overflow. Old images are evicted. Observations longer than 4.5K chars become bookmarks under `/tmp/work/bookmarks`, readable with `load_bookmark`. Delta state is kept in `/tmp/work/state.json`. A livelock monitor flags identical repeated reads, 3 calls in a row with less than 5% new output, and repeated GUI actions on an unchanged screen. |
-| [trajectory.py](control_plane/trajectory.py) | Writes ATIF-v1.8 `trajectory.json` after every step. Base64 images and secrets are scrubbed. Step 1 is written right away so the file exists even if the trial fails early. |
-| [container_io.py](control_plane/container_io.py) | Chunked base64 upload and `exec_safe`, to avoid `E2BIG`/`ARG_MAX` errors on large payloads. |
+## Usage
 
-### Stages (`stages/`)
-
-| Module | Stage |
-|---|---|
-| [prober.py](stages/prober.py) | **Stage 1.** Uploads helper scripts. Detects the topology (BIZ_HTTP, GUI over HTTP or X11, files), hosts, session cookie and available tools. Takes SHA-256 hashes of all inputs. Pre-extracts policy docs (PDF/text) and xlsx (stdlib JSON) into the prompt. Picks up to 2 skill cards by score. |
-| [container_scripts.py](stages/container_scripts.py) | Self-contained scripts that run inside the container: `PROBE_SCRIPT`, `EXTRACT_HELPERS_SCRIPT` (image crop/encode, pdf-text, xlsx-dump, html-text), `GUI_DRIVER_SCRIPT` (capture with ruler grid, OCR boxes, diff %, crop, HTTP or xdotool actions), and `POST_AUDIT_SCRIPT`. |
-| [gate.py](stages/gate.py) | **Stage 5.** Re-checks input SHA-256 hashes. Then runs symbolic guards: no mutations on read-only tasks, every email must have `in_reply_to`, at most 1 reply per recipient, and outputs only under `/app/output/`. Last, a fresh-context `v-pro` critic reviews the plan against the verbatim policy docs and the solver code. The critic returns APPROVE or REJECT with a `failure_layer` (SCOPE_VIOLATION, POLICY_SOLVER, EXTRACTION or FORMAT). |
-| [gui_engine.py](stages/gui_engine.py) | **Stage 4B.** Grounds actions on the current frame only. `act_reversible` runs batched safe operations. `act_commit` handles irreversible buttons (Duyệt, Từ chối, Lưu, Gửi, Xóa, ...) and requires `item_id`, scope attributes, a reason code and evidence. It goes through the gate before clicking. |
-| [post_audit.py](stages/post_audit.py) | **Stage 6.** Checks that outputs exist and match their schema, that inputs are unchanged, and that xlsx sheet names are intact. Recalculates xlsx in LibreOffice and fails on `#REF!`, `#NAME?`, `Err:` and similar errors. If the audit fails, runs a repair loop (at most 2 attempts) that cannot write to inputs. |
-
-### Safety interception in `agent.py`
-
-- `_INPUT_WRITE_RE` blocks, in every phase, any write or delete under `/app/files`, `/app/du_lieu_cu`, `/app/.session` or `/app/.gui_token`.
-- In the read-only phase, `_READONLY_BLOCK_RE` and `_OUTPUT_WRITE_RE` block POST/PUT/DELETE/PATCH, mail sends, GUI actions and writes to `/app/output`. These are allowed only after the gate approves. If gate retries run out, only safe writes to `/app/output` are allowed.
-- Every `compile_and_test_policy` call saves a versioned solver at `/tmp/work/solvers/vNN_*.py`. A new version becomes the main `policy_solver.py` only when marked final, or when it is not much shorter than the current one (at least 60% of its length). This prevents a short regression from replacing a good solver.
-- Model routing: `v-swift` by default. `v-flash` when the prompt is over about 110K chars. `v-pro` (low effort) after a livelock alert or 2 errors in a row. Image questions go to the vision model in a separate call, so base64 data never enters the main history.
-- Gateway infrastructure errors (`ServiceUnavailable`, 5xx, connection, rate limit) are passed through after the trajectory is flushed, so Harbor retries the trial.
-
-### Skill cards (`skills/`)
-
-`biz_http.md` (shop/mail/erp web apps), `excel_calc.md`, `gui_desktop.md`, `invoice_ocr.md` (vision OCR plus a Python arithmetic cross-check), `vn_encoding.md` (TCVN3/VNI/VISCII/CP1258 migration). They map to example domains d1–d6.
-
-## Tests
-
-[tests/test_vnpt_harness.py](../tests/test_vnpt_harness.py) has about 690 lines of unit tests for the dispatcher, governor, memory/livelock, gate guards, regex interception and trajectory. The tests use stdlib `unittest`, so `pytest` is not needed. From `kit/`:
+From `kit/` (WSL):
 
 ```bash
-../.venv/bin/python -m unittest discover -s tests -v
+# Run 0-token unit & invariant test suite (76 tests)
+.venv/bin/python -m unittest discover -s tests -v
+
+# Run graded examples
+.venv/bin/track2 run -p tasks/examples --agent-import-path vnpt_harness.agent:VNPTTrack2Agent -n 3 --job-name examples_v6
+
+# Generate telemetry & failure attribution report
+.venv/bin/python scripts/eval_report.py jobs/examples_v6
+
+# Official single-use public 100-task batch run (run only when ready)
+.venv/bin/track2 batch run --batch-id b0001 --agent-import-path vnpt_harness.agent:VNPTTrack2Agent -n 3
 ```
-
-Last run (2026-12-24): 17/17 OK in about 65 s. Most of that time is LiteLLM retrying a cost-map download when there is no network. The warnings it prints are harmless.
-
-## Open items / next steps
-
-- Commit the staged agent-safety files (`AGENTS.md`, `GEMINI.md`, `.agents/`).
-- Run the 100+ tasks in `tasks/public/` (they have no grader) to check for crashes, timeouts and token use. Then run the official batch.

@@ -1,4 +1,4 @@
-"""Layer [T] Tool Interface: Static cache-friendly tool schemas, prompt size estimation, and binary suppression."""
+"""Layer [T] v6.0 Tool Interface: Clean, concise tool schemas for Unified Pro-First + Visual GUI."""
 
 from __future__ import annotations
 
@@ -53,20 +53,23 @@ def suppress_binary_stdout(text: str) -> str:
 
 
 def build_base_tools(is_gui: bool = False) -> list[dict[str, Any]]:
-    """Build static OpenAI tool definitions (never mutated mid-run to preserve prompt prefix caching)."""
+    """Build v6.0 tool schemas (zero split-brain compiler; transactional commit_plan; clean GUI)."""
     tools: list[dict[str, Any]] = [
         {
             "type": "function",
             "function": {
                 "name": "run_shell",
                 "description": (
-                    "Run a bash/python command in the container. Batch multi-URL/file reads into one Python script; "
-                    "use `patch_file` for edits. Enforces `commit_mode`: `readonly` (/tmp/work/ only), "
-                    "`safe_output_only` (/app/output/ only), `full_commit` (approved outputs & mutations)."
+                    "Run bash/python inside the container (default 90s timeout, returns EXIT=124 on timeout). "
+                    "In readonly mode: write scratch/extracted/staged files only under `/tmp/work/`; "
+                    "never modify protected input dirs or `/app/output/` before Gate approval."
                 ),
                 "parameters": {
                     "type": "object",
-                    "properties": {"command": {"type": "string"}},
+                    "properties": {
+                        "command": {"type": "string"},
+                        "timeout_sec": {"type": "integer", "description": "Optional timeout (10-180s, default 90)."},
+                    },
                     "required": ["command"],
                 },
             },
@@ -76,8 +79,8 @@ def build_base_tools(is_gui: bool = False) -> list[dict[str, Any]]:
             "function": {
                 "name": "write_file",
                 "description": (
-                    "Write UTF-8 text to an absolute path (use `/tmp/work/` in readonly; `/app/output/` after Stage 5). "
-                    "Prefer `patch_file` for edits to existing scripts."
+                    "Write UTF-8 text to an absolute path (e.g. `/tmp/work/solver.py`). "
+                    "Use `patch_file` for targeted edits to existing scripts."
                 ),
                 "parameters": {
                     "type": "object",
@@ -93,7 +96,7 @@ def build_base_tools(is_gui: bool = False) -> list[dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "patch_file",
-                "description": "Surgically replace an exact non-empty substring inside an existing file. Prefer this over rewriting whole scripts with write_file when fixing parser/logic bugs.",
+                "description": "Replace an exact non-empty substring inside an existing file.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -108,30 +111,10 @@ def build_base_tools(is_gui: bool = False) -> list[dict[str, Any]]:
         {
             "type": "function",
             "function": {
-                "name": "compile_policy_solver",
-                "description": (
-                    "Compile and execute a read-only `/tmp/work/policy_solver.py` via fresh-context `v-pro` "
-                    "grounded in verbatim policy docs and extracted schemas; stages deliverables in `/tmp/work/staged_output/`."
-                ),
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "task_summary": {"type": "string", "description": "Brief target output and schema summary."},
-                        "extracted_data_paths": {"type": "array", "items": {"type": "string"}, "description": "Full paths under /tmp/work/extracted/."},
-                        "data_sample": {"type": "string", "description": "Compact schema and 2-3 sample rows."},
-                        "target_script_path": {"type": "string", "description": "Optional, default /tmp/work/policy_solver.py."},
-                    },
-                    "required": ["task_summary"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
                 "name": "inspect_image",
                 "description": (
-                    "Inspect an image file OR a single page of a scanned PDF (auto-rendered via pdftoppm). "
-                    "Optionally crop-zoom to box='x1,y1,x2,y2'. Set use_pro=true for hard handwriting, stamps, or arithmetic."
+                    "Inspect an image or a single PDF page (auto-rendered at 200 DPI) using multimodal vision. "
+                    "Optionally crop-zoom via `box='x1,y1,x2,y2'`. Defaults to `use_pro=true` for maximum accuracy."
                 ),
                 "parameters": {
                     "type": "object",
@@ -140,7 +123,7 @@ def build_base_tools(is_gui: bool = False) -> list[dict[str, Any]]:
                         "question": {"type": "string"},
                         "box": {"type": "string", "description": "Optional crop box 'x1,y1,x2,y2'."},
                         "page": {"type": "integer", "description": "1-based page number for PDFs (default 1)."},
-                        "use_pro": {"type": "boolean"},
+                        "use_pro": {"type": "boolean", "description": "Default true for precision OCR/stamps/handwriting."},
                     },
                     "required": ["path", "question"],
                 },
@@ -151,30 +134,17 @@ def build_base_tools(is_gui: bool = False) -> list[dict[str, Any]]:
             "function": {
                 "name": "batch_inspect_documents",
                 "description": (
-                    "Run parallel OCR/visual extraction across multiple scanned PDFs or images using v-flash "
-                    "with optional v-pro escalation for ambiguous handwriting, stamps, or tables. "
-                    "Saves structured results to /tmp/work/ocr_index.json and returns a compact summary."
+                    "Parallel OCR/visual extraction across multiple scanned PDFs or images via `v-flash` "
+                    "with automatic `v-pro` (`medium`) high-DPI verification for handwriting, red stamps, "
+                    "signatures, strikethroughs, checkmarks (✓/✗), or arithmetic. Writes `/tmp/work/ocr_index.json`."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "paths": {
-                            "type": "array",
-                            "items": {"type": "string"},
-                            "description": "Absolute container paths to PDFs or images.",
-                        },
-                        "question": {
-                            "type": "string",
-                            "description": "Extraction prompt applied to each document/page.",
-                        },
-                        "pages": {
-                            "type": "string",
-                            "description": "Optional page range for PDFs, e.g. '1-3' (default '1-5').",
-                        },
-                        "escalate_pro": {
-                            "type": "boolean",
-                            "description": "Escalate low-confidence/handwriting/stamp pages to v-pro.",
-                        },
+                        "paths": {"type": "array", "items": {"type": "string"}},
+                        "question": {"type": "string"},
+                        "pages": {"type": "string", "description": "Page range for PDFs, e.g. '1-5' (default '1-8')."},
+                        "escalate_pro": {"type": "boolean", "description": "Default true."},
                     },
                     "required": ["paths", "question"],
                 },
@@ -183,8 +153,26 @@ def build_base_tools(is_gui: bool = False) -> list[dict[str, Any]]:
         {
             "type": "function",
             "function": {
+                "name": "summarize_large_doc",
+                "description": (
+                    "Read-only 128K-context `v-flash` extractor for a single oversized (>35K chars) log, PDF text, "
+                    "or HTML dump so it does not crowd main context."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Absolute container path to UTF-8 text/JSON/HTML/log file."},
+                        "question": {"type": "string", "description": "Exact fields/rules/records to extract."},
+                    },
+                    "required": ["path", "question"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "load_bookmark",
-                "description": "Read verbatim lines (capped <= 7K chars) from a truncated observation bookmark in /tmp/work/bookmarks/.",
+                "description": "Read verbatim lines (<=6K chars) from a truncated observation bookmark in `/tmp/work/bookmarks/`.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -201,29 +189,52 @@ def build_base_tools(is_gui: bool = False) -> list[dict[str, Any]]:
             "function": {
                 "name": "submit_action_plan",
                 "description": (
-                    "Submit staged deliverables and planned mutations to the Stage 5 Pre-Commit Gate. "
-                    "On APPROVE, unlocks `commit_mode` for `/app/output/` writes and approved mutations."
+                    "Submit staged deliverables (`/tmp/work/staged_output/*`), `policy_checklist`, and planned "
+                    "mutations to the 2-Layer Pre-Commit Gate (Deterministic Checks + Independent `v-pro` Policy Audit). "
+                    "On APPROVE, the harness AUTOMATICALLY and IDEMPOTENTLY promotes approved outputs to `/app/output/` "
+                    "and executes structured `external_mutations` (or one-shot `commit_script`) exactly once!"
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "outputs": {
                             "type": "array",
-                            "description": "Planned deliverable files under /app/output/ with summary of schema/values.",
+                            "description": "Deliverables to promote to `/app/output/...` (each `{path, summary}`).",
                             "items": {"type": "object"},
                         },
                         "external_mutations": {
                             "type": "array",
-                            "description": "Planned HTTP POST/PUT/DELETE or email sends. Must be [] for read-only tasks.",
+                            "description": (
+                                "Executable HTTP/mail mutations (must be [] for read-only tasks). Each entry may include "
+                                "`idempotency_key`, `method` (POST/PUT/PATCH/DELETE), `url`, `json` or `form` or `data`, "
+                                "and for emails `to`, `in_reply_to`, `subject`, `body`."
+                            ),
+                            "items": {"type": "object"},
+                        },
+                        "commit_script": {
+                            "type": "string",
+                            "description": (
+                                "Optional path (e.g. `/tmp/work/commit_mutations.py`) for complex multi-step mutations "
+                                "(e.g. CSRF tokens). Executed ONCE by the harness on APPROVE; never run manually twice."
+                            ),
+                        },
+                        "policy_checklist": {
+                            "type": "array",
+                            "description": "Rule-by-rule verification checklist: [{clause, rule, how_enforced, verified_result}].",
                             "items": {"type": "object"},
                         },
                         "processed_item_ids": {
                             "type": "array",
-                            "description": "For GUI tasks: list of item_ids committed via gui_act_commit.",
+                            "description": "For GUI tasks: list of in-scope item_ids committed via `gui_commit`.",
                             "items": {"type": "string"},
                         },
+                        "readback_urls": {
+                            "type": "array",
+                            "description": "Optional HTTP GET URLs to verify after commit.",
+                            "items": {"type": "string"},
+                        },
+                        "solver_path": {"type": "string", "description": "Path to solver script (default `/tmp/work/solver.py`)."},
                         "verification_summary": {"type": "string"},
-                        "solver_path": {"type": "string", "description": "Optional path to solver script (default /tmp/work/policy_solver.py)."},
                     },
                     "required": ["outputs", "external_mutations", "verification_summary"],
                 },
@@ -233,7 +244,7 @@ def build_base_tools(is_gui: bool = False) -> list[dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "finish_task",
-                "description": "Finish execution and run Stage 6 deterministic Post-Audit.",
+                "description": "Finish execution and run Stage 4 Post-Commit Readback & Deterministic Audit.",
                 "parameters": {
                     "type": "object",
                     "properties": {"summary": {"type": "string"}},
@@ -251,8 +262,8 @@ def build_base_tools(is_gui: bool = False) -> list[dict[str, Any]]:
                     "function": {
                         "name": "update_state",
                         "description": (
-                            "Apply structured delta updates to /tmp/work/state.json. "
-                            "Track confirmed_rules, ruled_out hypotheses, extracted_files paths, and GUI items_status."
+                            "Update `/tmp/work/state.json`. Maintain `gui_scope_manifest` mapping every discovered "
+                            "item_id to `{in_scope: bool, decision: str, reason_code?: str, status: 'PENDING'|'COMMITTED_VERIFIED'|'SKIPPED_OUT_OF_SCOPE'}`."
                         ),
                         "parameters": {
                             "type": "object",
@@ -261,6 +272,7 @@ def build_base_tools(is_gui: bool = False) -> list[dict[str, Any]]:
                                 "ruled_out": {"type": "array", "items": {"type": "string"}},
                                 "extracted_files": {"type": "object"},
                                 "items_status": {"type": "object"},
+                                "gui_scope_manifest": {"type": "object"},
                             },
                         },
                     },
@@ -269,7 +281,7 @@ def build_base_tools(is_gui: bool = False) -> list[dict[str, Any]]:
                     "type": "function",
                     "function": {
                         "name": "gui_observe",
-                        "description": "Capture current annotated screenshot (ruler grid + SoM ui_boxes), pixel diff, and screen_hash.",
+                        "description": "Capture the current screenshot with crisp 50/100px coordinate ruler, pixel diff, and screen_hash.",
                         "parameters": {"type": "object", "properties": {}},
                     },
                 },
@@ -277,13 +289,13 @@ def build_base_tools(is_gui: bool = False) -> list[dict[str, Any]]:
                     "type": "function",
                     "function": {
                         "name": "gui_crop_zoom",
-                        "description": "Crop the latest GUI screenshot at 1:1 resolution (box='x1,y1,x2,y2') and inspect with vision.",
+                        "description": "Crop the latest GUI frame at 1:1 resolution with absolute coordinate rulers (`box='x1,y1,x2,y2'`) and inspect with vision.",
                         "parameters": {
                             "type": "object",
                             "properties": {
                                 "box": {"type": "string"},
                                 "question": {"type": "string"},
-                                "use_pro": {"type": "boolean"},
+                                "use_pro": {"type": "boolean", "description": "Default true."},
                             },
                             "required": ["box", "question"],
                         },
@@ -294,8 +306,9 @@ def build_base_tools(is_gui: bool = False) -> list[dict[str, Any]]:
                     "function": {
                         "name": "gui_act_reversible",
                         "description": (
-                            "Execute reversible GUI navigation/filtering/scrolling/typing ops. "
-                            "Scroll uses dy > 0 for DOWN and dy < 0 for UP. Prefer box_id for exact SoM clicks."
+                            "Execute a batched sequence of REVERSIBLE GUI actions (click row/tab/field, type text with "
+                            "`clear_first: true`, press Tab/Escape, scroll `dy > 0` DOWN / `dy < 0` UP, wait). "
+                            "Do NOT use for final Approve/Reject/Save/Submit/Send buttons — use `gui_act_commit` for those."
                         ),
                         "parameters": {
                             "type": "object",
@@ -313,15 +326,17 @@ def build_base_tools(is_gui: bool = False) -> list[dict[str, Any]]:
                     "function": {
                         "name": "gui_act_commit",
                         "description": (
-                            "Execute an IRREVERSIBLE GUI commit click (approve/reject/submit/save/delete). "
-                            "Prefer box_id from ui_boxes. Intercepted inline by Stage 5 Pre-Commit Gate before clicking."
+                            "Execute an IRREVERSIBLE GUI action (Approve, Reject, Save Answer, Submit, Send, Delete) "
+                            "at exact `(x, y)` (or `target_description`). Draws a crosshair crop for pre-click target "
+                            "verification and checks post-click visual diff before marking `item_id` committed."
                         ),
                         "parameters": {
                             "type": "object",
                             "properties": {
                                 "item_id": {"type": "string"},
                                 "target_description": {"type": "string"},
-                                "box_id": {"type": "integer", "description": "Optional SoM ui_boxes id for exact center click."},
+                                "x": {"type": "integer", "description": "Exact target pixel x from coordinate ruler."},
+                                "y": {"type": "integer", "description": "Exact target pixel y from coordinate ruler."},
                                 "scope_attributes": {"type": "object"},
                                 "evidence_summary": {"type": "string"},
                                 "reason_code": {"type": "string"},

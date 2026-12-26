@@ -16,22 +16,22 @@ from harbor.environments.base import BaseEnvironment
 from .container_io import upload_text
 from .tools import measure_messages
 
-MAX_INLINE_OBS_CHARS = 4_000
-MAX_BOOKMARK_RETURN_CHARS = 7_000
+MAX_INLINE_OBS_CHARS = 4_200
+MAX_BOOKMARK_RETURN_CHARS = 6_000
 MAX_HISTORY_TOOL_CHARS = 12_000
-MAX_COMPACT_DIGEST_CHARS = 3_000
+MAX_COMPACT_DIGEST_CHARS = 3_200
 MAX_ZONE2_STATE_CHARS = 4_000
 BOOKMARK_HEAD_CHARS = 1_800
 BOOKMARK_TAIL_CHARS = 1_200
-AGED_OBS_THRESHOLD_CHARS = 2_400
-AGED_OBS_HEAD_CHARS = 900
-AGED_OBS_TAIL_CHARS = 400
+AGED_OBS_THRESHOLD_CHARS = 3_200
+AGED_OBS_HEAD_CHARS = 1_200
+AGED_OBS_TAIL_CHARS = 500
 AGED_OBS_KEEP_HEAD = AGED_OBS_HEAD_CHARS
 AGED_OBS_KEEP_TAIL = AGED_OBS_TAIL_CHARS
 WRITE_FILE_COLLAPSE_CHARS = 1_200
-RUN_SHELL_COLLAPSE_CHARS = 3_000
+RUN_SHELL_COLLAPSE_CHARS = 2_400
 RECENT_FULL_OBS_TURNS = 8
-RECENT_FULL_WF_TURNS = 6
+RECENT_FULL_WF_TURNS = 4
 STATE_PATH = "/tmp/work/state.json"
 BOOKMARKS_DIR = "/tmp/work/bookmarks"
 _CMD_PATH_RE = re.compile(r"/(?:app|tmp)/[^\s'\"|;&)]+")
@@ -343,7 +343,7 @@ class _CallRecord:
 class MemoryAndLivelockPlane:
     """Manages Delta State, recoverable disk bookmarks, 3-zone prompts, and loop detection."""
 
-    def __init__(self, *, window_turns: int = 10, is_gui: bool = False) -> None:
+    def __init__(self, *, window_turns: int = 12, is_gui: bool = False) -> None:
         self.window_turns = window_turns
         self.is_gui = is_gui
         self.state: dict[str, Any] = {
@@ -351,6 +351,7 @@ class MemoryAndLivelockPlane:
             "ruled_out": [],
             "extracted_files": {},
             "items_status": {},
+            "gui_scope_manifest": {},
             "commits": [],
             "bookmarks": {},
         }
@@ -504,9 +505,10 @@ class MemoryAndLivelockPlane:
                         self.state[key].append(s)
                         existing.add(s)
                         changed = True
-        for key in ("extracted_files", "items_status"):
+        for key in ("extracted_files", "items_status", "gui_scope_manifest"):
             mapping = delta.get(key)
             if isinstance(mapping, dict):
+                self.state.setdefault(key, {})
                 for k, v in mapping.items():
                     self.state[key][str(k)] = v
                     changed = True
@@ -654,11 +656,12 @@ class MemoryAndLivelockPlane:
         while active_turns and active_turns[0][0].get("role") == "tool":
             active_turns = active_turns[1:]
 
-        latest_img_turn = -1
+        # Keep at most the latest 2 screenshots on GUI tasks (1 on non-GUI) to bound vision tokens.
+        img_turns = [idx for idx, group in enumerate(active_turns) if any(_has_image_part(m.get("content")) for m in group)]
+        keep_img_count = 2 if self.is_gui else 1
+        keep_img_turns = set(img_turns[-keep_img_count:]) if img_turns else set()
         latest_wf_turn_by_path: dict[str, int] = {}
         for idx, group in enumerate(active_turns):
-            if any(_has_image_part(m.get("content")) for m in group):
-                latest_img_turn = idx
             for m in group:
                 if m.get("role") == "assistant" and isinstance(m.get("tool_calls"), list):
                     for tc in m["tool_calls"]:
@@ -687,7 +690,7 @@ class MemoryAndLivelockPlane:
                         latest_wf_turn_by_path=latest_wf_turn_by_path,
                         full_cutoff_turn=full_wf_cutoff,
                     )
-                if idx < latest_img_turn and isinstance(cloned.get("content"), list):
+                if idx not in keep_img_turns and isinstance(cloned.get("content"), list):
                     cloned["content"] = _evict_images_from_content(cloned["content"])
                 if cloned.get("role") == "tool" and isinstance(cloned.get("content"), str):
                     if idx < full_obs_cutoff:
