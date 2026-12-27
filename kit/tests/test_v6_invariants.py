@@ -303,7 +303,7 @@ class TestV6Invariants(unittest.IsolatedAsyncioTestCase):
         )
         mem = MemoryAndLivelockPlane()
         with patch("vnpt_harness.agent.upload_text", AsyncMock()):
-            out, rid = await agent._run_inspect_image(
+            out, rid, used_pro = await agent._run_inspect_image(
                 env=env,
                 dispatcher=SimpleNamespace(complete=_fake_complete),
                 path="/app/files/doc.png",
@@ -311,10 +311,12 @@ class TestV6Invariants(unittest.IsolatedAsyncioTestCase):
                 box="",
                 page=1,
                 use_pro=True,
+                escalation_reason="blurry invoice total",
                 memory=mem,
             )
         self.assertEqual(calls, ["v-pro", "v-swift"])
         self.assertEqual(rid, "vis-fb")
+        self.assertFalse(used_pro)
         self.assertIn("500000 VND", out)
 
     def test_gui_v6_irreversible_edit_guard_and_critic_budget(self) -> None:
@@ -890,7 +892,7 @@ class TestV6Invariants(unittest.IsolatedAsyncioTestCase):
             agent = VNPTTrack2Agent(logs_dir=Path(td))
             gov = BudgetAndTimeGovernor()
             with patch("vnpt_harness.agent.upload_text", AsyncMock()):
-                out, rid = await agent._run_inspect_image(
+                out, rid, used_pro = await agent._run_inspect_image(
                     env=env,
                     dispatcher=SimpleNamespace(complete=_fake_complete),
                     path="/app/files/scan.png",
@@ -904,6 +906,7 @@ class TestV6Invariants(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([c["tier"] for c in calls], ["v-swift", "v-pro"])
         self.assertEqual(calls[1]["reasoning_effort"], "medium")
         self.assertEqual(rid, "pr-1")
+        self.assertTrue(used_pro)
         self.assertIn("1250000", out)
         self.assertEqual(gov.inspect_image_escalations, 1)
         st = gov.status_dict()
@@ -1431,6 +1434,8 @@ class TestV6Invariants(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(w_mid2, 37.3)
 
     async def test_v66_gate_late_clock_fastpath_and_vswift_fallback(self) -> None:
+        import httpx
+        import openai
         from vnpt_harness.control_plane.dispatcher import DispatchResult
 
         async def _fake_exec(cmd, timeout_sec=30):
@@ -1448,11 +1453,11 @@ class TestV6Invariants(unittest.IsolatedAsyncioTestCase):
 
         env = SimpleNamespace(exec=_fake_exec)
 
-        # 1. File-only plan with 35s remaining -> symbolic-finalize-fastpath (0 LLM calls).
+        # 1. File-only plan with 20s remaining (<25s) -> symbolic-finalize-fastpath (0 LLM calls).
         disp_fast = SimpleNamespace(complete=AsyncMock())
         now_fast = [0.0]
         gov_fast = BudgetAndTimeGovernor(timeout_sec=600.0, clock=lambda: now_fast[0])
-        now_fast[0] = 565.0  # 35s remaining
+        now_fast[0] = 580.0  # 20s remaining
         gate_fast = PreCommitGate(disp_fast, gov_fast)
         v_fast, cid_fast = await gate_fast.verify_batch_plan(
             env=env,
@@ -1464,41 +1469,691 @@ class TestV6Invariants(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cid_fast, "symbolic-finalize-fastpath")
         disp_fast.complete.assert_not_called()
 
-        # 2. Mutating plan with 40s remaining -> uses fast v-swift critic (NOT slow v-pro).
-        seen_tiers: list[str] = []
+        # 2. Both file-only and mutating plans at 35s remaining (25s <= rem < 40s) -> v-swift critic (max_tokens=2048).
+        seen_calls: list[tuple[str, str | None, int]] = []
 
-        async def _complete_sw(**kw):
-            seen_tiers.append(kw["tier"])
+        async def _complete_ok(**kw):
+            seen_calls.append((kw["tier"], kw.get("reasoning_effort"), kw.get("max_tokens", 0)))
             return DispatchResult(
                 content='{"verdict": "APPROVE", "failure_layer": "NONE", "defect": "", "fix_hint": ""}',
                 reasoning_content=None,
                 tool_calls=[],
                 finish_reason="stop",
-                response_id="sw-gate-ok",
-                model="v-swift",
-                tier="v-swift",
+                response_id=f"{kw['tier']}-gate-ok",
+                model=kw["tier"],
+                tier=kw["tier"],
                 prompt_tokens=10,
                 completion_tokens=10,
                 cached_tokens=0,
             )
 
-        now_sw = [0.0]
-        gov_sw = BudgetAndTimeGovernor(timeout_sec=600.0, clock=lambda: now_sw[0])
-        now_sw[0] = 560.0  # 40s remaining
-        gate_sw = PreCommitGate(SimpleNamespace(complete=_complete_sw), gov_sw)
-        v_sw, cid_sw = await gate_sw.verify_batch_plan(
+        for is_biz, ext_muts in ((False, []), (True, [{"method": "POST", "url": "http://shop.local:8080/api/orders/1"}])):
+            now_sw = [0.0]
+            gov_sw = BudgetAndTimeGovernor(timeout_sec=600.0, clock=lambda: now_sw[0])
+            now_sw[0] = 565.0  # 35s remaining
+            gate_sw = PreCommitGate(SimpleNamespace(complete=_complete_ok), gov_sw)
+            v_sw, cid_sw = await gate_sw.verify_batch_plan(
+                env=env,
+                instruction="Cập nhật kết quả.",
+                state={},
+                action_plan={"outputs": [{"path": "/app/output/answer.json"}], "external_mutations": ext_muts},
+                is_biz_http=is_biz,
+            )
+            self.assertEqual(v_sw.verdict, "APPROVE")
+            self.assertEqual(cid_sw, "v-swift-gate-ok")
+        self.assertEqual(seen_calls, [("v-swift", None, 2048), ("v-swift", None, 2048)])
+
+        # 3. Plan with 45s remaining (>=40s) -> full v-pro (medium, max_tokens=8192) critic.
+        seen_calls.clear()
+        now_pr = [0.0]
+        gov_pr = BudgetAndTimeGovernor(timeout_sec=600.0, clock=lambda: now_pr[0])
+        now_pr[0] = 555.0  # 45s remaining
+        gate_pr = PreCommitGate(SimpleNamespace(complete=_complete_ok), gov_pr)
+        v_pr, cid_pr = await gate_pr.verify_batch_plan(
             env=env,
-            instruction="Cập nhật đơn trên cổng HTTP.",
+            instruction="Ghi kết quả vào `/app/output/answer.json`.",
             state={},
-            action_plan={
-                "outputs": [{"path": "/app/output/answer.json"}],
-                "external_mutations": [{"method": "POST", "url": "http://shop.local:8080/api/orders/1"}],
-            },
-            is_biz_http=True,
+            action_plan={"outputs": [{"path": "/app/output/answer.json"}], "external_mutations": []},
         )
-        self.assertEqual(v_sw.verdict, "APPROVE")
-        self.assertEqual(cid_sw, "sw-gate-ok")
-        self.assertEqual(seen_tiers, ["v-swift"])
+        self.assertEqual(v_pr.verdict, "APPROVE")
+        self.assertEqual(cid_pr, "v-pro-gate-ok")
+        self.assertEqual(seen_calls, [("v-pro", "medium", 8192)])
+
+        # 4. Transient 429 at 30s remaining (<35s) -> symbolic-late-429-fallback.
+        req = httpx.Request("POST", "https://example.invalid/v1/chat/completions")
+        resp = httpx.Response(429, request=req, json={"error": {"message": "idg_00000429"}})
+
+        async def _complete_429(**kw):
+            raise openai.RateLimitError("idg_00000429", response=resp, body=None)
+
+        now_rl = [0.0]
+        gov_rl = BudgetAndTimeGovernor(timeout_sec=600.0, clock=lambda: now_rl[0])
+        now_rl[0] = 570.0  # 30s remaining
+        gate_rl = PreCommitGate(SimpleNamespace(complete=_complete_429), gov_rl)
+        v_rl, cid_rl = await gate_rl.verify_batch_plan(
+            env=env,
+            instruction="Ghi kết quả vào `/app/output/answer.json`.",
+            state={},
+            action_plan={"outputs": [{"path": "/app/output/answer.json"}], "external_mutations": []},
+        )
+        self.assertEqual(v_rl.verdict, "APPROVE")
+        self.assertEqual(cid_rl, "symbolic-late-429-fallback")
+
+    def test_v67_budget_fences_390_510_575(self) -> None:
+        now = [0.0]
+        gov = BudgetAndTimeGovernor(timeout_sec=600.0, clock=lambda: now[0])
+        for t, exp in (
+            (0.0, "NORMAL"),
+            (389.9, "NORMAL"),
+            (390.0, "CONVERGE"),
+            (509.9, "CONVERGE"),
+            (510.0, "FINALIZE"),
+            (574.9, "FINALIZE"),
+            (575.0, "EMERGENCY_FLUSH"),
+        ):
+            now[0] = t
+            self.assertEqual(gov.phase(), exp, msg=f"elapsed={t}")
+
+        # Verify proportional scaling on non-600s timeout (300s -> 195 / 255 / 287.5).
+        now_s = [0.0]
+        gov_s = BudgetAndTimeGovernor(timeout_sec=300.0, clock=lambda: now_s[0])
+        now_s[0] = 194.9
+        self.assertEqual(gov_s.phase(), "NORMAL")
+        now_s[0] = 195.0
+        self.assertEqual(gov_s.phase(), "CONVERGE")
+        now_s[0] = 255.0
+        self.assertEqual(gov_s.phase(), "FINALIZE")
+        now_s[0] = 287.5
+        self.assertEqual(gov_s.phase(), "EMERGENCY_FLUSH")
+
+    async def test_v67_vpro_serialized_and_429_headers_logged(self) -> None:
+        import asyncio
+        import httpx
+        import openai
+        from vnpt_harness.control_plane.dispatcher import (
+            ModelDispatcher,
+            _TIER_CONCURRENCY_LIMITS,
+            _extract_rate_limit_headers,
+        )
+
+        self.assertEqual(_TIER_CONCURRENCY_LIMITS["v-pro"], 1)
+
+        # Header allowlist normalizes mixed case and excludes Authorization / Set-Cookie.
+        hdrs = _extract_rate_limit_headers(
+            {
+                "Retry-After": "4",
+                "X-RateLimit-Remaining-Requests": "0",
+                "X-Request-Id": "req-abc-123",
+                "Date": "Sun, 27 Dec 2026 07:00:00 GMT",
+                "Authorization": "Bearer super-secret-key",
+                "Set-Cookie": "sid=secret",
+            }
+        )
+        self.assertEqual(
+            hdrs,
+            {
+                "retry-after": "4",
+                "x-ratelimit-remaining-requests": "0",
+                "x-request-id": "req-abc-123",
+                "date": "Sun, 27 Dec 2026 07:00:00 GMT",
+            },
+        )
+        self.assertNotIn("authorization", hdrs)
+        self.assertNotIn("set-cookie", hdrs)
+
+        # End-to-end 429 retry logs allowlisted headers in trajectory operational field and detail.
+        req = httpx.Request("POST", "https://example.invalid/v1/chat/completions")
+        resp_429 = httpx.Response(
+            429,
+            request=req,
+            headers={
+                "Retry-After": "1",
+                "X-RateLimit-Limit-RPM": "12",
+                "X-Request-Id": "rid-999",
+                "Authorization": "Bearer NEVER_LOG",
+            },
+            json={"error": {"message": "idg_00000429 rate limited"}},
+        )
+        calls = 0
+
+        async def _fake_create(**kw):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise openai.RateLimitError("idg_00000429", response=resp_429, body=None)
+            return SimpleNamespace(
+                id="ok-1",
+                model="v-pro",
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="stop",
+                        message=SimpleNamespace(content="ok", tool_calls=None),
+                    )
+                ],
+                usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5, prompt_tokens_details=None),
+            )
+
+        fake_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=_fake_create)))
+        logged_steps: list[dict] = []
+        fake_traj = SimpleNamespace(
+            register_secret=lambda s: None,
+            add_message_step=lambda **kw: logged_steps.append(kw),
+        )
+        disp = ModelDispatcher(
+            base_url="https://example.invalid/v1",
+            api_key="dummy-key",
+            default_model_id="v-pro",
+            governor=BudgetAndTimeGovernor(timeout_sec=600.0),
+            trajectory=fake_traj,
+            client=fake_client,
+        )
+        with patch("vnpt_harness.control_plane.dispatcher.asyncio.sleep", AsyncMock()):
+            res = await disp.complete(
+                tier="v-pro",
+                messages=[
+                    {"role": "system", "content": "sys"},
+                    {"role": "user", "content": "hi"},
+                ],
+                max_tokens=64,
+            )
+        self.assertEqual(res.content, "ok")
+        self.assertEqual(len(logged_steps), 1)
+        op = logged_steps[0]["extra"]["operational"]
+        self.assertEqual(op["retry_reason"], "rate_limit_429")
+        self.assertEqual(op["rate_limit_headers"]["retry-after"], "1")
+        self.assertEqual(op["rate_limit_headers"]["x-ratelimit-limit-rpm"], "12")
+        self.assertEqual(op["rate_limit_headers"]["x-request-id"], "rid-999")
+        self.assertNotIn("NEVER_LOG", json.dumps(logged_steps[0]))
+
+    async def test_v67_vision_guardrail_box_effort_escalation_reason_and_total_cap(self) -> None:
+        from vnpt_harness.agent import VNPTTrack2Agent, _should_auto_escalate_vision
+        from vnpt_harness.control_plane.memory import count_bpe_tokens
+        from vnpt_harness.control_plane.tools import build_base_tools
+
+        # 1. Non-GUI tool schema remains strictly < 1,520 BPE tokens with escalation_reason added.
+        cli_tok = count_bpe_tokens(json.dumps(build_base_tools(is_gui=False), ensure_ascii=False, sort_keys=True))
+        self.assertLess(cli_tok, 1_520, msg=f"Non-GUI tools exceeded 1520 tok: {cli_tok}")
+
+        # 2. _should_auto_escalate_vision: non-invoice arithmetic_check=null does NOT falsely escalate;
+        #    invoice arithmetic_check.match=false DOES escalate.
+        self.assertFalse(
+            _should_auto_escalate_vision(
+                '{"fields": {"slot": "09:00"}, "all_fields_legible": true, "needs_pro_escalation": false, "line_items": null, "arithmetic_check": null}'
+            )
+        )
+        self.assertTrue(
+            _should_auto_escalate_vision(
+                '{"fields": {"total": 1000}, "all_fields_legible": true, "needs_pro_escalation": false, "line_items": [{"amt": 600}, {"amt": 500}], "arithmetic_check": {"computed_sum": 1100, "printed_total": 1000, "match": false}}'
+            )
+        )
+
+        # 3. _run_inspect_image:
+        #    - box= alone does NOT inflate v-pro effort to medium (stays low)
+        #    - use_pro=True with empty escalation_reason unconditionally downgrades to v-swift even on repeat paths
+        #    - arithmetic_check.match=false auto-escalates v-swift -> v-pro (medium) with used_pro=True
+        #    - cache hit returns used_pro=False (no double-counting)
+        calls: list[dict] = []
+
+        async def _fake_complete(**kw):
+            calls.append(kw)
+            q = kw["messages"][1]["content"][1]["text"]
+            if kw["tier"] == "v-swift" and "mismatch" in q:
+                return SimpleNamespace(
+                    model="v-swift",
+                    content='{"fields": {"total": 100}, "all_fields_legible": true, "needs_pro_escalation": false, "line_items": [{"amt": 60}, {"amt": 50}], "arithmetic_check": {"computed_sum": 110, "printed_total": 100, "match": false}}',
+                    response_id="sw-mm",
+                )
+            return SimpleNamespace(
+                model=kw["tier"],
+                content='{"fields": {"total": 110}, "all_fields_legible": true, "needs_pro_escalation": false, "line_items": null, "arithmetic_check": null}',
+                response_id=f"{kw['tier']}-{len(calls)}",
+            )
+
+        env = SimpleNamespace(
+            exec=AsyncMock(return_value=SimpleNamespace(return_code=0, stdout='{"b64": "AAAA"}', stderr="")),
+            upload_file=AsyncMock(),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            agent = VNPTTrack2Agent(logs_dir=Path(td))
+            mem = MemoryAndLivelockPlane()
+            gov = BudgetAndTimeGovernor()
+            with patch("vnpt_harness.agent.upload_text", AsyncMock()):
+                # (a) use_pro=True + box + valid escalation_reason + plain question -> v-pro with effort="low" (NOT medium!)
+                _, rid_a, used_a = await agent._run_inspect_image(
+                    env=env,
+                    dispatcher=SimpleNamespace(complete=_fake_complete),
+                    path="/app/files/inv.png",
+                    question="Read printed total",
+                    box="10,10,200,100",
+                    page=1,
+                    use_pro=True,
+                    escalation_reason="total digit smudged",
+                    memory=mem,
+                    governor=gov,
+                )
+                self.assertTrue(used_a)
+                self.assertEqual(calls[-1]["tier"], "v-pro")
+                self.assertEqual(calls[-1]["reasoning_effort"], "low")
+
+                # (b) Cache hit on exact same call returns used_pro=False (zero double counting).
+                _, rid_cache, used_cache = await agent._run_inspect_image(
+                    env=env,
+                    dispatcher=SimpleNamespace(complete=_fake_complete),
+                    path="/app/files/inv.png",
+                    question="Read printed total",
+                    box="10,10,200,100",
+                    page=1,
+                    use_pro=True,
+                    escalation_reason="total digit smudged",
+                    memory=mem,
+                    governor=gov,
+                )
+                self.assertEqual(rid_cache, "vision-cache")
+                self.assertFalse(used_cache)
+
+                # (c) use_pro=True with EMPTY escalation_reason unconditionally downgrades to v-swift
+                #     even on the same path /app/files/inv.png!
+                _, _, used_c = await agent._run_inspect_image(
+                    env=env,
+                    dispatcher=SimpleNamespace(complete=_fake_complete),
+                    path="/app/files/inv.png",
+                    question="Read invoice number",
+                    box="",
+                    page=1,
+                    use_pro=True,
+                    escalation_reason="   ",
+                    memory=mem,
+                    governor=gov,
+                )
+                self.assertFalse(used_c)
+                self.assertEqual(calls[-1]["tier"], "v-swift")
+
+                # (d) v-swift arithmetic_check.match=false auto-escalates to v-pro (medium) with used_pro=True.
+                _, _, used_d = await agent._run_inspect_image(
+                    env=env,
+                    dispatcher=SimpleNamespace(complete=_fake_complete),
+                    path="/tmp/work/band1.png",
+                    question="Check mismatch total",
+                    box="",
+                    page=1,
+                    use_pro=False,
+                    memory=mem,
+                    governor=gov,
+                )
+                self.assertTrue(used_d)
+                self.assertEqual(calls[-2]["tier"], "v-swift")
+                self.assertEqual(calls[-1]["tier"], "v-pro")
+                self.assertEqual(calls[-1]["reasoning_effort"], "medium")
+                self.assertEqual(gov.inspect_image_escalations, 1)
+
+        # 4. Total pro_vision_calls soft-cap triggers across distinct convert-generated /tmp/work/*.png paths
+        #    AND _pre_inspect skips use_pro=True calls.
+        from harbor.models.agent.context import AgentContext
+        from vnpt_harness.control_plane.dispatcher import DispatchResult
+        from vnpt_harness.stages.post_audit import AuditReport
+        from vnpt_harness.stages.prober import EnvManifest
+
+        seen_vision_obs: list[str] = []
+        turn_idx = 0
+
+        class _CapDispatcher:
+            tier_collapse_warning = None
+            models = {"v-flash": "v-flash", "v-swift": "v-swift", "v-pro": "v-pro"}
+
+            def __init__(self, **kw):
+                pass
+
+            async def complete(self, **kw):
+                nonlocal turn_idx
+                if kw.get("log_subcall_stage", "").startswith("vision_inspect"):
+                    return DispatchResult(
+                        content='{"fields": {"v": 1}, "all_fields_legible": true, "needs_pro_escalation": false, "line_items": null, "arithmetic_check": null}',
+                        reasoning_content=None,
+                        tool_calls=[],
+                        finish_reason="stop",
+                        response_id="vis-cap",
+                        model=kw["tier"],
+                        tier=kw["tier"],
+                        prompt_tokens=10,
+                        completion_tokens=10,
+                        cached_tokens=0,
+                    )
+                turn_idx += 1
+                if turn_idx == 1:
+                    # 4 distinct /tmp/work/band*.png use_pro=True calls on a 1-image task -> soft cap = max(3, 2*1) = 3
+                    tcs = [
+                        {
+                            "id": f"c-{i}",
+                            "name": "inspect_image",
+                            "arguments": {
+                                "path": f"/tmp/work/band{i}.png",
+                                "question": f"Read row {i}",
+                                "use_pro": True,
+                                "escalation_reason": f"blurry row {i}",
+                            },
+                            "raw_arguments": "{}",
+                            "parse_error": None,
+                        }
+                        for i in range(1, 5)
+                    ]
+                else:
+                    for m in kw.get("messages") or []:
+                        if m.get("role") == "tool":
+                            seen_vision_obs.append(str(m.get("content") or ""))
+                    tcs = [
+                        {
+                            "id": "c-fin",
+                            "name": "finish_task",
+                            "arguments": {"summary": "done"},
+                            "raw_arguments": "{}",
+                            "parse_error": None,
+                        }
+                    ]
+                return DispatchResult(
+                    content="",
+                    reasoning_content=None,
+                    tool_calls=tcs,
+                    finish_reason="tool_calls",
+                    response_id=f"main-{turn_idx}",
+                    model="v-pro",
+                    tier="v-pro",
+                    prompt_tokens=100,
+                    completion_tokens=20,
+                    cached_tokens=0,
+                    raw_message_dict={"role": "assistant", "content": ""},
+                )
+
+            async def close(self):
+                pass
+
+        fake_env = SimpleNamespace(
+            exec=AsyncMock(return_value=SimpleNamespace(return_code=0, stdout='{"b64": "AAAA"}', stderr="")),
+            upload_file=AsyncMock(),
+        )
+        fake_manifest = EnvManifest(
+            topology="CLI_DATA",
+            input_dirs=["/app/files"],
+            input_files=[{"path": "/app/files/HD_5953.png", "ext": ".png"}],
+            requires_output_files=False,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            agent = VNPTTrack2Agent(logs_dir=Path(td), model_name="openai/v-pro")
+            with (
+                patch("vnpt_harness.agent.ModelDispatcher", _CapDispatcher),
+                patch("vnpt_harness.agent.run_prober", AsyncMock(return_value=fake_manifest)),
+                patch("vnpt_harness.agent.upload_text", AsyncMock()),
+                patch("vnpt_harness.agent.promote_staged_outputs_if_needed", AsyncMock(return_value=[])),
+                patch("vnpt_harness.agent.run_post_audit", AsyncMock(return_value=AuditReport(passed=True, input_intact_ok=True))),
+                patch("vnpt_harness.agent.verify_post_commit_readback", AsyncMock(side_effect=lambda env, **kw: kw["audit_report"])),
+            ):
+                await agent.run("Read invoice", fake_env, AgentContext())
+        self.assertTrue(
+            any("[VISION BUDGET NOTICE:" in obs for obs in seen_vision_obs),
+            msg=f"Expected [VISION BUDGET NOTICE] on 4th distinct crop path, got: {seen_vision_obs}",
+        )
+
+    async def test_v67_exec_safe_outer_watchdog_liveness_probe_and_fail_fast(self) -> None:
+        import asyncio
+        from harbor.models.agent.context import AgentContext
+        from vnpt_harness.agent import VNPTTrack2Agent
+        from vnpt_harness.control_plane.dispatcher import DispatchResult, ServiceUnavailableError
+        from vnpt_harness.stages.prober import EnvManifest
+
+        # 1. Hung env.exec -> outer watchdog cancels, liveness probe `true` succeeds -> recovers rc=124.
+        async def _hang_once_then_true(cmd, timeout_sec=90):
+            if cmd == "true":
+                return SimpleNamespace(return_code=0, stdout="", stderr="")
+            await asyncio.sleep(60.0)
+
+        env_recover = SimpleNamespace(exec=_hang_once_then_true)
+        res = await exec_safe(
+            env_recover,
+            "python3 hung.py",
+            timeout_sec=5,
+            _host_timeout_override=0.05,
+            _liveness_timeout_sec=0.5,
+        )
+        self.assertEqual(res.return_code, 124)
+        self.assertIn("Host watchdog canceled hung exec", res.stderr)
+
+        # 2. Second consecutive host hang on the SAME env fails fast with ServiceUnavailableError.
+        with self.assertRaises(ServiceUnavailableError):
+            await exec_safe(
+                env_recover,
+                "python3 hung2.py",
+                timeout_sec=5,
+                _host_timeout_override=0.05,
+                _liveness_timeout_sec=0.5,
+            )
+
+        # 3. Dead liveness probe (`true` also hangs) fails fast immediately on the 1st hang.
+        async def _hang_forever(cmd, timeout_sec=90):
+            await asyncio.sleep(60.0)
+
+        env_dead = SimpleNamespace(exec=_hang_forever)
+        with self.assertRaises(ServiceUnavailableError):
+            await exec_safe(
+                env_dead,
+                "python3 dead.py",
+                timeout_sec=5,
+                _host_timeout_override=0.05,
+                _liveness_timeout_sec=0.05,
+            )
+
+        # 4. End-to-end: ServiceUnavailableError raised by exec_safe inside run_shell propagates out of
+        #    VNPTTrack2Agent.run() (not swallowed) AND flushes ATIF trajectory with 0 token parity delta.
+        class _OneShellDispatcher:
+            tier_collapse_warning = None
+            models = {"v-flash": "v-flash", "v-swift": "v-swift", "v-pro": "v-pro"}
+
+            def __init__(self, **kw):
+                self._gov = kw.get("governor")
+
+            async def complete(self, **kw):
+                if self._gov is not None:
+                    self._gov.record_usage("v-pro", 120, 30, 0)
+                return DispatchResult(
+                    content="",
+                    reasoning_content=None,
+                    tool_calls=[
+                        {
+                            "id": "call-hang",
+                            "name": "run_shell",
+                            "arguments": {"command": "python3 stuck.py"},
+                            "raw_arguments": "{}",
+                            "parse_error": None,
+                        }
+                    ],
+                    finish_reason="tool_calls",
+                    response_id="r-hang",
+                    model="v-pro",
+                    tier="v-pro",
+                    prompt_tokens=120,
+                    completion_tokens=30,
+                    cached_tokens=0,
+                    raw_message_dict={"role": "assistant", "content": ""},
+                )
+
+            async def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            agent = VNPTTrack2Agent(logs_dir=Path(td), model_name="openai/v-pro")
+            ctx = AgentContext()
+            fake_manifest = EnvManifest(topology="CLI_DATA", input_dirs=["/app/files"], requires_output_files=False)
+            with (
+                patch("vnpt_harness.agent.ModelDispatcher", _OneShellDispatcher),
+                patch("vnpt_harness.agent.run_prober", AsyncMock(return_value=fake_manifest)),
+                patch("vnpt_harness.agent.exec_safe", AsyncMock(side_effect=ServiceUnavailableError("wedged container"))),
+            ):
+                with self.assertRaises(ServiceUnavailableError):
+                    await agent.run("Test hang propagation", SimpleNamespace(exec=AsyncMock()), ctx)
+            tpath = Path(td) / "trajectory.json"
+            self.assertTrue(tpath.is_file())
+            traj = json.loads(tpath.read_text(encoding="utf-8"))
+            self.assertEqual(traj["final_metrics"]["total_prompt_tokens"], 120)
+            self.assertEqual(ctx.n_input_tokens, 120)
+            self.assertEqual(traj["final_metrics"]["total_completion_tokens"], 30)
+            self.assertEqual(ctx.n_output_tokens, 30)
+
+    def test_v67_s1_12k_2500_thresholds(self) -> None:
+        from vnpt_harness.control_plane.memory import S1_INPUT_THRESHOLD_TOK, S1_MIN_RECLAIM_TOK
+
+        self.assertEqual(S1_INPUT_THRESHOLD_TOK, 12_000)
+        self.assertEqual(S1_MIN_RECLAIM_TOK, 2_500)
+
+    def test_v67_trajectory_preserves_16k_write_file_and_exp7_subcall_calibration(self) -> None:
+        import importlib.util
+        from vnpt_harness.control_plane.trajectory import TrajectoryLogger
+        from vnpt_harness.stages.prober import EnvManifest
+
+        # 1. TrajectoryLogger preserves up to 16,000 chars on write_file.content while still scrubbing secrets.
+        big_solver = "# solver\n" + ("x = 12345\n" * 1_100) + "# Authorization: Bearer TOPSECRET123\n"
+        self.assertGreater(len(big_solver), 10_000)
+        self.assertLess(len(big_solver), 15_000)
+        with tempfile.TemporaryDirectory() as td:
+            tlog = TrajectoryLogger(logs_dir=td, agent_name="vnpt-track2", agent_version="6.7.0", default_model="v-pro")
+            tlog.register_secret("TOPSECRET123")
+            tlog.add_message_step(
+                source="system",
+                message="Stage 0 Probe & Route",
+                extra={
+                    "stage": "probe_and_route",
+                    "portal_map": [
+                        {
+                            "url": "http://erp.local:8080/",
+                            "final_url": "http://erp.local:8080/home",
+                            "status": 200,
+                            "ok": True,
+                            "title": "Live ERP Portal",
+                            "api_endpoints": ["/api/v1/sales"],
+                        }
+                    ],
+                },
+            )
+            sid = tlog.begin_agent_step(
+                message="Writing solver",
+                model_name="v-pro",
+                response_id="main-1",
+                stage="extract_solve",
+                tool_calls=[
+                    {
+                        "id": "wf-1",
+                        "name": "write_file",
+                        "arguments": {"path": "/tmp/work/solver.py", "content": big_solver},
+                    }
+                ],
+                prompt_tokens=2000,
+                completion_tokens=400,
+                cached_tokens=0,
+                contextual={"extra_notice": "Check closing day refunds."},
+            )
+            tlog.append_step_observation(sid, "wf-1", "OK written")
+            tlog.finish_agent_step(sid, tool_status="completed")
+            # Add a subcall step that must be passed through separately in Exp 7.
+            tlog.record_subcall_step(
+                stage="gate_batch_critic",
+                model_name="v-pro",
+                response_id="gate-1",
+                message='{"verdict": "APPROVE"}',
+                prompt_tokens=5000,
+                completion_tokens=300,
+                cached_tokens=0,
+                parent_step_id=sid,
+                parent_tool_call_id="wf-1",
+            )
+            tlog.flush()
+            traj = json.loads((Path(td) / "trajectory.json").read_text(encoding="utf-8"))
+
+        main_step = [s for s in traj["steps"] if s["source"] == "agent" and not (s.get("extra") or {}).get("subcall")][0]
+        saved_content = main_step["tool_calls"][0]["arguments"]["content"]
+        self.assertGreater(len(saved_content), 10_000)
+        self.assertNotIn("TRUNCATED", saved_content)
+        self.assertNotIn("TOPSECRET123", saved_content)
+        self.assertIn("[REDACTED_SECRET]", saved_content)
+        self.assertEqual(traj["final_metrics"]["total_prompt_tokens"], 7000)
+
+        # 2. Exp 7 replay separates subcall steps and hydrates live portal_map from probe_and_route.
+        spec = importlib.util.spec_from_file_location(
+            "exp_ctx_v67",
+            Path(__file__).resolve().parents[1] / "scripts" / "experiment_short_term_context.py",
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        manifest = EnvManifest(topology="BIZ_HTTP", hosts=["erp.local"], input_dirs=["/app/files"])
+        rep = mod.replay_single_trajectory_v67(
+            traj,
+            task_name="d1.tra-cuu-doanh-so.s0001",
+            instruction="Compute sales",
+            manifest=manifest,
+        )
+        self.assertTrue(rep["hydrated_live_probe"])
+        self.assertEqual(rep["main_steps"], 1)
+        self.assertEqual(rep["subcall_steps"], 1)
+        self.assertEqual(rep["subcall_prompt_tokens"], 5000)
+        self.assertEqual(rep["recorded_main_prompt_tokens"], 2000)
+        self.assertEqual(manifest.portal_map[0]["title"], "Live ERP Portal")
+
+    def test_v67_eval_report_guard_blocked_dict_not_false_positive(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "eval_report_v67",
+            Path(__file__).resolve().parents[1] / "scripts" / "eval_report.py",
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            trial_dir = Path(td) / "d1.sample__abc123"
+            (trial_dir / "agent").mkdir(parents=True)
+            (trial_dir / "verifier").mkdir(parents=True)
+            (trial_dir / "verifier" / "reward.txt").write_text("1.0\n", encoding="utf-8")
+            (trial_dir / "result.json").write_text(
+                json.dumps(
+                    {
+                        "task_name": "d1.sample",
+                        "agent_result": {"n_input_tokens": 200, "n_output_tokens": 40, "n_cache_tokens": 0},
+                        "verifier_result": {"rewards": {"reward": 1.0}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            traj = {
+                "schema_version": "ATIF-v1.8",
+                "session_id": "s1",
+                "agent": {"name": "vnpt-track2", "version": "6.7.0", "model_name": "v-pro"},
+                "steps": [
+                    {
+                        "step_id": 1,
+                        "source": "agent",
+                        "model_name": "v-pro",
+                        "message": "step1",
+                        "metrics": {"prompt_tokens": 100, "completion_tokens": 20, "cached_tokens": 0},
+                        "extra": {"stage": "extract_solve", "operational": {"guard_blocked": {"c1": False}}},
+                    },
+                    {
+                        "step_id": 2,
+                        "source": "agent",
+                        "model_name": "v-pro",
+                        "message": "step2",
+                        "metrics": {"prompt_tokens": 100, "completion_tokens": 20, "cached_tokens": 0},
+                        "extra": {"stage": "extract_solve", "operational": {"guard_blocked": {"c2": False, "c3": True}}},
+                    },
+                ],
+                "final_metrics": {"total_prompt_tokens": 200, "total_completion_tokens": 40, "total_cached_tokens": 0},
+            }
+            (trial_dir / "agent" / "trajectory.json").write_text(json.dumps(traj), encoding="utf-8")
+            ev = mod.analyze_trial(trial_dir)
+            self.assertIn("guard_blocks=1", ev["rubric"]["solver_safety"]["evidence"])
+            # All-False dict must report guard_blocks=0 (no false positive from bool({"c1": False}) == True).
+            traj["steps"][1]["extra"]["operational"]["guard_blocked"] = {"c2": False, "c3": False}
+            (trial_dir / "agent" / "trajectory.json").write_text(json.dumps(traj), encoding="utf-8")
+            ev0 = mod.analyze_trial(trial_dir)
+            self.assertIn("guard_blocks=0", ev0["rubric"]["solver_safety"]["evidence"])
+            self.assertEqual(ev0["rubric"]["solver_safety"]["status"], "pass")
 
 
 if __name__ == "__main__":

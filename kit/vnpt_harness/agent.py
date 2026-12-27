@@ -153,9 +153,41 @@ class VNPTAgentOptions(AgentOptions):
     )
 
 
+_IMG_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"})
+
+
+def _should_auto_escalate_vision(text: str) -> bool:
+    """Escalate v-swift vision output to v-pro (medium) only on explicit legibility/arithmetic triggers."""
+    if not text:
+        return False
+    obj = extract_last_json_object(text)
+    if isinstance(obj, dict):
+        if obj.get("needs_pro_escalation") is True:
+            return True
+        arith = obj.get("arithmetic_check")
+        if isinstance(arith, dict) and arith.get("match") is False:
+            return True
+        return False
+    return bool(re.search(r'"?needs_pro_escalation"?\s*[:=]\s*true\b', text, flags=re.I))
+
+
+def _compact_probe_extra(manifest: EnvManifest) -> dict[str, Any]:
+    """Build compact live Stage-0 probe sections for ATIF replay (Exp 7) without bloating logs."""
+    out: dict[str, Any] = {}
+    if manifest.portal_map:
+        out["portal_map"] = list(manifest.portal_map[:12])
+    if manifest.spa_api_catalog:
+        out["spa_api_catalog"] = dict(manifest.spa_api_catalog)
+    if manifest.nav_pages:
+        out["nav_pages"] = list(manifest.nav_pages[:12])
+    if manifest.mail_inbox:
+        out["mail_inbox"] = dict(manifest.mail_inbox)
+    return out
+
+
 @dataclass
 class _LoopState:
-    """Mutable per-trial loop state (v6.0)."""
+    """Mutable per-trial loop state (v6.7)."""
 
     instruction: str
     manifest: EnvManifest
@@ -179,6 +211,7 @@ class _LoopState:
     last_solver_output: str = ""
     rejected_staged_hashes: dict[str, str] = field(default_factory=dict)
     correction_trace: list[dict[str, Any]] = field(default_factory=list)
+    pro_vision_calls: int = 0
     step_idx: int = 0
     current_parent_step_id: int | None = None
     current_tool_call_id: str | None = None
@@ -291,15 +324,19 @@ class VNPTTrack2Agent(BaseAgent):
         page: int,
         use_pro: bool,
         memory: MemoryAndLivelockPlane,
+        escalation_reason: str = "",
         governor: BudgetAndTimeGovernor | None = None,
         parent_step_id: int | None = None,
         parent_tool_call_id: str | None = None,
-    ) -> tuple[str, str]:
+    ) -> tuple[str, str, bool]:
         pnum = int(page or 1)
-        cache_key = (path.strip(), pnum, (box or "").strip(), bool(use_pro), question.strip())
+        # Unconditionally downgrade use_pro=True without a specific escalation_reason to v-swift first
+        # (v-swift still auto-escalates cleanly when handwriting/stamps/arithmetic mismatch appear).
+        effective_use_pro = bool(use_pro) and bool((escalation_reason or "").strip())
+        cache_key = (path.strip(), pnum, (box or "").strip(), effective_use_pro, question.strip())
         cached = memory.lookup_vision_cache(cache_key)
         if cached is not None:
-            return cached, "vision-cache"
+            return cached, "vision-cache", False
 
         if path.lower().endswith(".pdf"):
             cmd = (
@@ -308,10 +345,10 @@ class VNPTTrack2Agent(BaseAgent):
             )
             r_pdf = await env.exec(cmd, timeout_sec=35)
             if r_pdf.return_code != 0 or not r_pdf.stdout:
-                return f"ERROR: Failed to render PDF page {page} of {path}", "render-err"
+                return f"ERROR: Failed to render PDF page {page} of {path}", "render-err", False
             pages = list(json.loads(r_pdf.stdout.strip()).get("pages") or [])
             if not pages:
-                return f"ERROR: No rendered PNG returned for {path} page {page}", "render-err"
+                return f"ERROR: No rendered PNG returned for {path} page {page}", "render-err", False
             img_path = str(pages[0].get("path") or "")
         else:
             img_path = path
@@ -333,15 +370,15 @@ class VNPTTrack2Agent(BaseAgent):
 
         r_img = await env.exec(f"python3 /tmp/work/extract.py image {shlex.quote(img_path)}", timeout_sec=20)
         if r_img.return_code != 0 or not r_img.stdout:
-            return f"ERROR: Could not read image {img_path}", "img-err"
+            return f"ERROR: Could not read image {img_path}", "img-err", False
         img_data = json.loads(r_img.stdout.strip())
         img_b64 = str(img_data.get("b64") or "")
         if not img_b64:
-            return f"ERROR: Empty base64 image for {img_path}", "img-err"
+            return f"ERROR: Empty base64 image for {img_path}", "img-err", False
 
-        tier = "v-pro" if use_pro else "v-swift"
+        tier = "v-pro" if effective_use_pro else "v-swift"
         q_low = (question or "").lower()
-        needs_deep_vision = bool(box) or any(
+        needs_deep_vision = any(
             k in q_low for k in ("handwrit", "viết tay", "stamp", "dấu", "chữ ký", "signature", "gạch", "strikethrough", "tích", "chéo", "verify", "kiểm tra lại")
         )
         vis_effort = ("medium" if needs_deep_vision else "low") if tier == "v-pro" else None
@@ -351,9 +388,12 @@ class VNPTTrack2Agent(BaseAgent):
                 "content": (
                     "You are a precision visual document analyst. Read visible text, digits, written-in-words amounts, "
                     "dates, red stamps/seals, signatures, strikethroughs, and ✓/✗ checkmarks literally. "
-                    "Verify arithmetic if line items and totals appear. Report uncertainty explicitly. "
-                    "Return concise structured extraction (exact numbers, dates, stamps, totals in compact JSON or bullets). "
-                    "Set `needs_pro_escalation: true` if handwriting, red stamps, strikethroughs, blurry digits, or dense tables require high-precision verification."
+                    "Return concise structured extraction as compact JSON with keys: "
+                    "`fields` (object of exact numbers, dates, stamps, text), `all_fields_legible` (bool), "
+                    "`needs_pro_escalation` (bool — true only if handwriting, red stamps, strikethroughs, blurry digits, or dense tables require high-precision verification), "
+                    "`line_items` (list of rows if this is an invoice/financial table, else null), and "
+                    "`arithmetic_check` (`{\"computed_sum\": number, \"printed_total\": number, \"match\": bool}` ONLY if this is an invoice/financial table with line items and a total, else null). "
+                    "Report uncertainty explicitly."
                 ),
             },
             {
@@ -364,6 +404,7 @@ class VNPTTrack2Agent(BaseAgent):
                 ],
             },
         ]
+        used_pro = tier == "v-pro"
         try:
             res = await dispatcher.complete(
                 tier=tier,
@@ -374,9 +415,9 @@ class VNPTTrack2Agent(BaseAgent):
                 parent_step_id=parent_step_id,
                 parent_tool_call_id=parent_tool_call_id,
             )
-            # When leaf v-swift explicitly flags hard handwriting/stamps/strikethroughs/blurry digits,
-            # auto-escalate once to v-pro (medium) for authoritative extraction.
-            if tier == "v-swift" and re.search(r'"?needs_pro_escalation"?\s*[:=]\s*true\b', res.content or "", flags=re.I):
+            # When leaf v-swift explicitly flags hard handwriting/stamps/strikethroughs/blurry digits
+            # or an invoice arithmetic mismatch, auto-escalate once to v-pro (medium).
+            if tier == "v-swift" and _should_auto_escalate_vision(res.content or ""):
                 if governor is not None:
                     governor.inspect_image_escalations += 1
                 res = await dispatcher.complete(
@@ -388,9 +429,11 @@ class VNPTTrack2Agent(BaseAgent):
                     parent_step_id=parent_step_id,
                     parent_tool_call_id=parent_tool_call_id,
                 )
+                used_pro = True
         except openai.BadRequestError as exc:
             err_msg = str(exc)
             if tier == "v-pro":
+                used_pro = False
                 try:
                     res = await dispatcher.complete(
                         tier="v-swift",
@@ -406,12 +449,14 @@ class VNPTTrack2Agent(BaseAgent):
                         f"ERROR: Vision API rejected image ({err_msg[:180]}; fallback={str(exc2)[:120]}). "
                         "Use text extraction (`pdftotext` / `/tmp/work/extracted/`) or inspect a cropped region instead.",
                         "vision-blocked",
+                        False,
                     )
             else:
                 return (
                     f"ERROR: Vision API rejected image ({err_msg[:200]}). "
                     "Use text extraction (`pdftotext` / `/tmp/work/extracted/`) or inspect a cropped region instead.",
                     "vision-blocked",
+                    False,
                 )
         raw_stem = posixpath.splitext(posixpath.basename(path.strip().replace("\\", "/")))[0]
         safe_stem = re.sub(r"[^A-Za-z0-9_-]+", "_", raw_stem).strip("_")[:60] or "image"
@@ -424,7 +469,7 @@ class VNPTTrack2Agent(BaseAgent):
             saved_note = ""
         out = f"[{res.model} resp={res.response_id}{saved_note}]\n{res.content}"
         memory.store_vision_cache(cache_key, out)
-        return out, res.response_id
+        return out, res.response_id, used_pro
 
     async def _run_summarize_large_doc(
         self,
@@ -1143,6 +1188,7 @@ class VNPTTrack2Agent(BaseAgent):
                     "readiness_ok": manifest.readiness_ok,
                     "probe_error": manifest.probe_error,
                     "case_card_ids": [c.id for c in case_cards],
+                    **_compact_probe_extra(manifest),
                 },
             )
 
@@ -1310,6 +1356,7 @@ class VNPTTrack2Agent(BaseAgent):
                 if s3_triggered_this_turn:
                     governor.s3_guard_count += 1
                 approx_chars = estimate_prompt_chars(messages)
+                notice_for_step = pending_notice
                 pending_notice = None
                 prev_livelock_alert = None
                 if ls.recovery_turns_left > 1:
@@ -1392,6 +1439,8 @@ class VNPTTrack2Agent(BaseAgent):
                         "approx_prompt_chars": approx_chars,
                         "window_turns": memory.window_turns,
                         "commit_mode": ls.commit_mode,
+                        **({"extra_notice": notice_for_step} if notice_for_step else {}),
+                        "state_keys": sorted(k for k, v in memory.state.items() if v),
                     },
                 )
                 governor.record_stage_usage(stage_label, res.prompt_tokens, res.completion_tokens, res.cached_tokens)
@@ -1416,10 +1465,12 @@ class VNPTTrack2Agent(BaseAgent):
                 step_had_semantic_error = False
                 livelock_hit: str | None = None
 
-                # Pre-execute parallel inspect_image batches concurrently (up to 2 in flight to avoid 429 storms).
+                # Pre-execute parallel v-swift inspect_image batches concurrently (never parallelize v-pro).
                 inspect_tcs = [
                     tc for tc in res.tool_calls
-                    if tc.get("name") == "inspect_image" and not tc.get("parse_error")
+                    if tc.get("name") == "inspect_image"
+                    and not tc.get("parse_error")
+                    and not bool((tc.get("arguments") or {}).get("use_pro", False))
                 ]
                 if len(inspect_tcs) >= 2:
                     _vis_sem = asyncio.Semaphore(2)
@@ -1428,7 +1479,7 @@ class VNPTTrack2Agent(BaseAgent):
                         a_item = tc_item["arguments"]
                         async with _vis_sem:
                             try:
-                                await self._run_inspect_image(
+                                _, _, pre_used_pro = await self._run_inspect_image(
                                     env=environment,
                                     dispatcher=dispatcher,
                                     path=str(a_item.get("path", "")),
@@ -1436,11 +1487,16 @@ class VNPTTrack2Agent(BaseAgent):
                                     box=str(a_item.get("box", "")),
                                     page=int(a_item.get("page", 1)),
                                     use_pro=bool(a_item.get("use_pro", False)),
+                                    escalation_reason=str(a_item.get("escalation_reason", "")),
                                     memory=memory,
                                     governor=governor,
                                     parent_step_id=parent_step_id,
                                     parent_tool_call_id=tc_item["id"],
                                 )
+                                if pre_used_pro:
+                                    ls.pro_vision_calls += 1
+                            except _INFRA_PASSTHROUGH:
+                                raise
                             except Exception:
                                 pass
 
@@ -1472,7 +1528,7 @@ class VNPTTrack2Agent(BaseAgent):
                         )
                     elif fn_name == "inspect_image":
                         try:
-                            vobs, _ = await self._run_inspect_image(
+                            vobs, _, used_pro = await self._run_inspect_image(
                                 env=environment,
                                 dispatcher=dispatcher,
                                 path=str(args.get("path", "")),
@@ -1480,12 +1536,27 @@ class VNPTTrack2Agent(BaseAgent):
                                 box=str(args.get("box", "")),
                                 page=int(args.get("page", 1) or 1),
                                 use_pro=bool(args.get("use_pro", False)),
+                                escalation_reason=str(args.get("escalation_reason", "")),
                                 memory=memory,
                                 governor=governor,
                                 parent_step_id=parent_step_id,
                                 parent_tool_call_id=call_id,
                             )
+                            if used_pro:
+                                ls.pro_vision_calls += 1
+                            n_visual = len(manifest.scanned_pdfs) + sum(
+                                1 for f in manifest.input_files if str(f.get("ext") or "").lower() in _IMG_EXTS
+                            )
+                            soft_cap = max(3, 2 * max(1, n_visual))
+                            if ls.pro_vision_calls > soft_cap and (used_pro or bool(args.get("use_pro", False))):
+                                vobs += (
+                                    f"\n\n[VISION BUDGET NOTICE: Used {ls.pro_vision_calls} v-pro vision calls "
+                                    f"(soft cap {soft_cap} across {max(1, n_visual)} visual input(s)). "
+                                    "Rely on already-verified fields in /tmp/work/extracted/vision_*.txt and avoid redundant crops.]"
+                                )
                             outcome = _ToolOutcome(obs=vobs)
+                        except _INFRA_PASSTHROUGH:
+                            raise
                         except ContextOverflowError as exc:
                             outcome = _ToolOutcome(obs=f"ERROR: Context overflow in inspect_image ({str(exc)[:180]})", had_error=True)
                         except Exception as exc:
@@ -1509,6 +1580,8 @@ class VNPTTrack2Agent(BaseAgent):
                                 parent_tool_call_id=call_id,
                             )
                             outcome = _ToolOutcome(obs=str(bres.get("summary") or json.dumps(bres, ensure_ascii=False)), had_error=not bool(bres.get("ok")))
+                        except _INFRA_PASSTHROUGH:
+                            raise
                         except Exception as exc:
                             outcome = _ToolOutcome(obs=f"ERROR: batch_inspect_documents failed: {type(exc).__name__}: {exc}", had_error=True)
                     elif fn_name == "summarize_large_doc":
@@ -1521,6 +1594,8 @@ class VNPTTrack2Agent(BaseAgent):
                                 parent_step_id=parent_step_id,
                                 parent_tool_call_id=call_id,
                             )
+                        except _INFRA_PASSTHROUGH:
+                            raise
                         except Exception as exc:
                             outcome = _ToolOutcome(obs=f"ERROR: summarize_large_doc failed: {type(exc).__name__}: {exc}", had_error=True)
                     elif fn_name == "load_bookmark":

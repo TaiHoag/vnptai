@@ -431,7 +431,14 @@ def analyze_trial(trial_dir: Path) -> dict[str, Any]:
             secret_found = True
         if stage == "post_audit" and _NO_OUTPUT_RE.search(combined_text):
             missing_output_step_ids.append(sid)
-        if op.get("guard_blocked") or _GUARD_BLOCK_RE.search(obs_text):
+        gb_raw = op.get("guard_blocked")
+        if isinstance(gb_raw, dict):
+            step_guard_blocked = any(bool(v) for v in gb_raw.values())
+        elif isinstance(gb_raw, bool):
+            step_guard_blocked = gb_raw
+        else:
+            step_guard_blocked = bool(_GUARD_BLOCK_RE.search(obs_text))
+        if step_guard_blocked:
             n_guard_blocks += 1
             guard_step_ids.append(sid)
         if _PARSE_ERR_RE.search(obs_text):

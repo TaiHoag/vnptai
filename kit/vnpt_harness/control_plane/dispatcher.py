@@ -66,10 +66,27 @@ def _compute_429_wait_sec(
     wait_s = min(raw, max(1.0, remaining_sec - 10.0))
     return max(1.0, wait_s), secs_to_next_min
 _TIER_CONCURRENCY_LIMITS = {
-    "v-pro": 2,
+    "v-pro": 1,
     "v-swift": 4,
     "v-flash": 4,
 }
+
+_RATE_LIMIT_HEADER_ALLOWLIST = ("retry-after", "x-request-id", "date")
+
+
+def _extract_rate_limit_headers(headers: Any) -> dict[str, str]:
+    """Return allowlisted rate-limit diagnostic headers (lowercased keys, never auth/cookies)."""
+    if not headers or not hasattr(headers, "items"):
+        return {}
+    out: dict[str, str] = {}
+    try:
+        for raw_k, raw_v in headers.items():
+            k = str(raw_k).strip().lower()
+            if k in _RATE_LIMIT_HEADER_ALLOWLIST or k.startswith("x-ratelimit-"):
+                out[k] = str(raw_v).strip()[:120]
+    except Exception:
+        return {}
+    return out
 # Per-tier rolling 60s TPM soft caps (~10% headroom under v1.2 API limits: 53.3K / 66.7K / 80K).
 _TIER_TPM_SOFT_CAP = {
     "v-pro": 48_000,
@@ -451,23 +468,34 @@ class ModelDispatcher:
     def resolve_model(self, tier: str) -> str:
         return self.models.get(tier) or self.default_model_id or tier
 
-    def _log_system_retry(self, reason: str, *, attempt: int, sleep_ms: int = 0, detail: str = "") -> None:
+    def _log_system_retry(
+        self,
+        reason: str,
+        *,
+        attempt: int,
+        sleep_ms: int = 0,
+        detail: str = "",
+        extra_operational: dict[str, Any] | None = None,
+    ) -> None:
         if self.trajectory is None or not hasattr(self.trajectory, "add_message_step"):
             return
         try:
             msg = f"Gateway retry ({reason}, attempt={attempt}, sleep_ms={sleep_ms})"
             if detail:
                 msg += f": {detail[:300]}"
+            op_payload: dict[str, Any] = {
+                "retry_reason": reason,
+                "attempt": attempt,
+                "retry_sleep_ms": sleep_ms,
+            }
+            if extra_operational:
+                op_payload.update(extra_operational)
             self.trajectory.add_message_step(
                 source="system",
                 message=msg,
                 extra={
                     "stage": "gateway_retry",
-                    "operational": {
-                        "retry_reason": reason,
-                        "attempt": attempt,
-                        "retry_sleep_ms": sleep_ms,
-                    },
+                    "operational": op_payload,
                 },
             )
         except Exception:
@@ -597,13 +625,25 @@ class ModelDispatcher:
         total_llm_ms = 0
         total_retry_sleep_ms = 0
 
-        async def _sleep_and_record(wait_s: float, reason: str, attempt: int, detail: str = "") -> None:
+        async def _sleep_and_record(
+            wait_s: float,
+            reason: str,
+            attempt: int,
+            detail: str = "",
+            extra_operational: dict[str, Any] | None = None,
+        ) -> None:
             nonlocal total_retry_sleep_ms
             ms = int(round(max(0.0, wait_s) * 1000.0))
             total_retry_sleep_ms += ms
             self.governor.total_retry_sleep_ms += ms
             self.governor.retry_count += 1
-            self._log_system_retry(reason, attempt=attempt, sleep_ms=ms, detail=detail)
+            self._log_system_retry(
+                reason,
+                attempt=attempt,
+                sleep_ms=ms,
+                detail=detail,
+                extra_operational=extra_operational,
+            )
             await asyncio.sleep(wait_s)
 
         while True:
@@ -674,19 +714,29 @@ class ModelDispatcher:
                     retry_after = 0.0
                     resp = getattr(exc, "response", None)
                     hdrs = getattr(resp, "headers", None) if resp is not None else None
-                    if hdrs:
-                        raw_ra = hdrs.get("retry-after") or hdrs.get("Retry-After")
-                        if raw_ra:
-                            try:
-                                retry_after = min(30.0, max(1.0, float(raw_ra)))
-                            except ValueError:
-                                retry_after = 0.0
+                    rl_hdrs = _extract_rate_limit_headers(hdrs)
+                    raw_ra = rl_hdrs.get("retry-after")
+                    if raw_ra:
+                        try:
+                            retry_after = min(30.0, max(1.0, float(raw_ra)))
+                        except ValueError:
+                            retry_after = 0.0
                     wait_s, secs_to_next_min = _compute_429_wait_sec(
                         infra_attempts, retry_after, self.governor.remaining_sec()
                     )
                     if "example.invalid" not in self.base_url:
                         _record_tier_cooldown(tier, min(wait_s, max(1.0, secs_to_next_min + 0.5)))
-                    await _sleep_and_record(wait_s, "rate_limit_429", infra_attempts, msg)
+                    detail_429 = msg
+                    if rl_hdrs:
+                        hdr_str = ", ".join(f"{k}={v}" for k, v in sorted(rl_hdrs.items()))
+                        detail_429 = f"{msg[:180]} | headers={{{hdr_str}}}"
+                    await _sleep_and_record(
+                        wait_s,
+                        "rate_limit_429",
+                        infra_attempts,
+                        detail_429,
+                        extra_operational={"rate_limit_headers": rl_hdrs} if rl_hdrs else None,
+                    )
                     continue
                 raise
             except openai.APITimeoutError as exc:

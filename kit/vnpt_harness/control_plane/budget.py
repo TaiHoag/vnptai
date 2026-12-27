@@ -94,9 +94,9 @@ class BudgetAndTimeGovernor:
         scale = self.timeout_sec / 600.0 if self.timeout_sec > 0 else 1.0
         if elapsed >= 575.0 * scale:
             return "EMERGENCY_FLUSH"
-        if elapsed >= 540.0 * scale:
+        if elapsed >= 510.0 * scale:
             return "FINALIZE"
-        if elapsed >= 330.0 * scale:
+        if elapsed >= 390.0 * scale:
             return "CONVERGE"
         return "NORMAL"
 

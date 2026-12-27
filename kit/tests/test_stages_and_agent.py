@@ -235,8 +235,8 @@ class TestStagesAndAgent(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught, len(seeded_neg))
 
     def test_v6_version(self) -> None:
-        self.assertEqual(__version__, "6.6.0")
-        self.assertEqual(self.agent.version(), "6.6.0")
+        self.assertEqual(__version__, "6.7.0")
+        self.assertEqual(self.agent.version(), "6.7.0")
 
     async def test_prober_populates_portal_map_end_to_end(self) -> None:
         portal_entries = [
@@ -465,14 +465,16 @@ class TestStagesAndAgent(unittest.IsolatedAsyncioTestCase):
         mem = MemoryAndLivelockPlane()
         manifest = EnvManifest(topology="CLI_DATA", input_dirs=["/app/files"])
 
-        await agent._run_inspect_image(
+        _, _, used_pro_sw = await agent._run_inspect_image(
             env=env, dispatcher=disp, path="/app/files/a.png", question="Read total",
             box="", page=1, use_pro=False, memory=mem,
         )
-        await agent._run_inspect_image(
+        _, _, used_pro_pr = await agent._run_inspect_image(
             env=env, dispatcher=disp, path="/app/files/a.png", question="Read stamp",
-            box="", page=1, use_pro=True, memory=mem,
+            box="", page=1, use_pro=True, escalation_reason="red stamp illegible", memory=mem,
         )
+        self.assertFalse(used_pro_sw)
+        self.assertTrue(used_pro_pr)
         self.assertEqual(len(vision_calls), 2)
         self.assertEqual(vision_calls[0]["tier"], "v-swift")
         self.assertEqual(vision_calls[0]["max_tokens"], 1536)
@@ -632,7 +634,7 @@ class TestStagesAndAgent(unittest.IsolatedAsyncioTestCase):
         manifest = EnvManifest(topology="CLI_DATA", input_dirs=["/app/files"])
 
         with patch("vnpt_harness.agent.upload_text", side_effect=_fake_upload_text):
-            obs1, rid1 = await agent._run_inspect_image(
+            obs1, rid1, used_pro1 = await agent._run_inspect_image(
                 env=env,
                 dispatcher=disp,
                 path="/app/files/scan 01 (final).pdf",
@@ -642,7 +644,7 @@ class TestStagesAndAgent(unittest.IsolatedAsyncioTestCase):
                 use_pro=False,
                 memory=mem,
             )
-            obs2, rid2 = await agent._run_inspect_image(
+            obs2, rid2, used_pro2 = await agent._run_inspect_image(
                 env=env,
                 dispatcher=disp,
                 path="/app/files/scan 01 (final).pdf",
@@ -652,6 +654,8 @@ class TestStagesAndAgent(unittest.IsolatedAsyncioTestCase):
                 use_pro=False,
                 memory=mem,
             )
+        self.assertFalse(used_pro1)
+        self.assertFalse(used_pro2)
 
         expected_saved = "/tmp/work/extracted/vision_scan_01_final_p2.txt"
         self.assertEqual(len(vision_calls), 1)

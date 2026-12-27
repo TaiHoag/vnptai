@@ -702,9 +702,9 @@ class TestMemoryToolsAndRouter(unittest.TestCase):
     def test_v6_budget_540s_finalize_xhigh_cap_and_xlsx_xml_hack_guard(self) -> None:
         now = [0.0]
         gov = BudgetAndTimeGovernor(timeout_sec=600.0, clock=lambda: now[0])
-        now[0] = 539.0
+        now[0] = 509.0
         self.assertEqual(gov.phase(), "CONVERGE")
-        now[0] = 540.0
+        now[0] = 510.0
         self.assertEqual(gov.phase(), "FINALIZE")
 
         now[0] = 100.0

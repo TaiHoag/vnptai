@@ -129,14 +129,28 @@ class TrajectoryLogger:
     def _build_atif_calls(self, step_id: int, tool_calls: list[dict[str, Any]] | None) -> list[ToolCall] | None:
         if not tool_calls:
             return None
-        return [
-            ToolCall(
-                tool_call_id=str(tc.get("id") or f"call_{step_id}_{i}"),
-                function_name=str(tc.get("name") or "unknown"),
-                arguments=self._sanitize_obj(tc.get("arguments") or {}),
+        out: list[ToolCall] = []
+        for i, tc in enumerate(tool_calls, 1):
+            fn_name = str(tc.get("name") or "unknown")
+            raw_args = tc.get("arguments") or {}
+            if fn_name == "write_file" and isinstance(raw_args, dict):
+                sanitized_args: dict[str, Any] = {}
+                for k, v in raw_args.items():
+                    ks = str(k)
+                    if ks == "content" and isinstance(v, str):
+                        sanitized_args[ks] = self.sanitize_text(v, max_chars=16_000)
+                    else:
+                        sanitized_args[ks] = self._sanitize_obj(v)
+            else:
+                sanitized_args = self._sanitize_obj(raw_args)
+            out.append(
+                ToolCall(
+                    tool_call_id=str(tc.get("id") or f"call_{step_id}_{i}"),
+                    function_name=fn_name,
+                    arguments=sanitized_args,
+                )
             )
-            for i, tc in enumerate(tool_calls, 1)
-        ]
+        return out
 
     def logs_dir_bytes(self) -> int:
         total = 0

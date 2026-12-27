@@ -1188,23 +1188,29 @@ def run_exp6_prompts_and_tools_v6() -> dict[str, Any]:
 
 
 # ============================================================================
-# EXP 7: GATEWAY-CALIBRATED TRAJECTORY REPLAY (AUTO-DISCOVERS v6 JOBS + sim_error_pct!)
+# EXP 7: GATEWAY-CALIBRATED TRAJECTORY REPLAY (AUTO-DISCOVERS v6.7/v6 JOBS + HONEST CALIBRATION)
 # ============================================================================
 def _discover_replay_trials() -> tuple[str, list[pathlib.Path]]:
-    """Prefer live examples_v6_1_run* (all 18 trials) or other v6 job dirs if present; else archived fallback."""
+    """Prefer live examples_v6_7_run* -> examples_v6_1_run* -> other v6 job dirs; else archived fallback."""
     jobs_dir = KIT_ROOT / "jobs"
+    v67_trials: list[pathlib.Path] = []
     v61_trials: list[pathlib.Path] = []
     v6_trials: list[pathlib.Path] = []
     if jobs_dir.is_dir():
         for jdir in sorted(jobs_dir.iterdir()):
             if not jdir.is_dir():
                 continue
-            if jdir.name.startswith("examples_v6_1_run"):
+            if jdir.name.startswith("examples_v6_7_run"):
+                for tjson in sorted(jdir.glob("*/agent/trajectory.json")):
+                    v67_trials.append(tjson.parent.parent)
+            elif jdir.name.startswith("examples_v6_1_run"):
                 for tjson in sorted(jdir.glob("*/agent/trajectory.json")):
                     v61_trials.append(tjson.parent.parent)
             elif any(tag in jdir.name for tag in ("v6_", "v6.", "pilot_v6")):
                 for tjson in sorted(jdir.glob("*/agent/trajectory.json")):
                     v6_trials.append(tjson.parent.parent)
+    if v67_trials:
+        return "v6.7_live_examples_k3", v67_trials
     if v61_trials:
         return "v6.1_live_examples_k3", v61_trials
     if v6_trials:
@@ -1221,6 +1227,187 @@ def _discover_replay_trials() -> tuple[str, list[pathlib.Path]]:
     return "archived_local_fallback_no_v6_jobs_on_disk", [p for p in fallback if (p / "agent" / "trajectory.json").is_file()]
 
 
+def _hydrate_manifest_from_trajectory(manifest: EnvManifest, steps: list[dict[str, Any]]) -> bool:
+    """Hydrate live Stage-0 portal/API/mail sections from probe_and_route extra when persisted (v6.7+)."""
+    hydrated = False
+    for s in steps:
+        extra = s.get("extra") if isinstance(s.get("extra"), dict) else {}
+        if extra.get("stage") != "probe_and_route":
+            continue
+        if isinstance(extra.get("portal_map"), list):
+            manifest.portal_map = list(extra["portal_map"])
+            hydrated = True
+        if isinstance(extra.get("spa_api_catalog"), dict):
+            manifest.spa_api_catalog = dict(extra["spa_api_catalog"])
+            hydrated = True
+        if isinstance(extra.get("nav_pages"), list):
+            manifest.nav_pages = list(extra["nav_pages"])
+            hydrated = True
+        if isinstance(extra.get("mail_inbox"), dict):
+            manifest.mail_inbox = dict(extra["mail_inbox"])
+            hydrated = True
+        break
+    return hydrated
+
+
+def replay_single_trajectory_v67(
+    td: dict[str, Any],
+    *,
+    task_name: str,
+    instruction: str,
+    manifest: EnvManifest,
+) -> dict[str, Any]:
+    """Replay a recorded trajectory honestly: separate subcalls, hydrate live probe fields, apply S1=12K/2.5K."""
+    all_steps = td.get("steps", [])
+    hydrated = _hydrate_manifest_from_trajectory(manifest, all_steps)
+    route, cards = DecisionRouter(governor=BudgetAndTimeGovernor()).route_initial(instruction, manifest)
+    sys_v6 = build_system_prompt(cards, manifest, route=route)
+    pin_v6 = format_manifest_block(instruction, manifest)
+    pin_v67 = format_manifest_block(instruction, manifest)
+    tools = build_base_tools(manifest.is_gui)
+
+    agent_steps = [s for s in all_steps if s.get("source") == "agent"]
+    main_steps = [s for s in agent_steps if (s.get("extra") or {}).get("subcall") is not True]
+    subcall_steps = [s for s in agent_steps if (s.get("extra") or {}).get("subcall") is True]
+
+    recorded_main_prompt = sum(int((s.get("metrics") or {}).get("prompt_tokens") or 0) for s in main_steps)
+    recorded_subcall_prompt = sum(int((s.get("metrics") or {}).get("prompt_tokens") or 0) for s in subcall_steps)
+    recorded_prompt = recorded_main_prompt + recorded_subcall_prompt
+    recorded_completion = sum(int((s.get("metrics") or {}).get("completion_tokens") or 0) for s in agent_steps)
+    traj_ver = str((td.get("agent") or {}).get("version") or "unknown")
+
+    mem_60 = MemoryAndLivelockPlane(window_turns=12, is_gui=manifest.is_gui)
+    mem_67 = MemoryAndLivelockPlane(window_turns=12, is_gui=manifest.is_gui)
+    hist_60: list[dict[str, Any]] = []
+    hist_67: list[dict[str, Any]] = []
+    prev_60: list[int] = []
+    prev_67: list[int] = []
+    t60_main_sum = c60_sum = t67_main_sum = c67_sum = 0
+    s1_masks = 0
+
+    for idx, step in enumerate(main_steps, 1):
+        ctx_extra = ((step.get("extra") or {}).get("contextual")) or {}
+        extra_notice = ctx_extra.get("extra_notice") if isinstance(ctx_extra, dict) else None
+
+        m60 = mem_60.build_messages(
+            system_prompt=sys_v6,
+            pinned_task_block=pin_v6,
+            raw_history=hist_60,
+            extra_notice=extra_notice,
+        )
+        assert_no_adjacent_user_roles(m60, context=f"exp7_v60:{task_name}:t{idx}")
+        t60 = token_list_for_request(m60, tools, sort_keys=False)
+
+        m67 = mem_67.build_messages(
+            system_prompt=sys_v6,
+            pinned_task_block=pin_v67,
+            raw_history=hist_67,
+            extra_notice=extra_notice,
+        )
+        assert_no_adjacent_user_roles(m67, context=f"exp7_v67:{task_name}:t{idx}")
+        t67 = token_list_for_request(m67, tools, sort_keys=True)
+        if len(t67) >= 12_000:
+            did_m, _ = mask_old_observations_batch(hist_67, keep_recent_turns=4, min_reclaim_tokens=2_500)
+            if did_m:
+                s1_masks += 1
+                m67 = mem_67.build_messages(
+                    system_prompt=sys_v6,
+                    pinned_task_block=pin_v67,
+                    raw_history=hist_67,
+                    extra_notice=extra_notice,
+                )
+                t67 = token_list_for_request(m67, tools, sort_keys=True)
+        if len(t67) >= 32_000 and mem_67.compact_to_recent(hist_67, keep_recent_turns=4):
+            m67 = mem_67.build_messages(
+                system_prompt=sys_v6,
+                pinned_task_block=pin_v67,
+                raw_history=hist_67,
+                extra_notice=extra_notice,
+            )
+            t67 = token_list_for_request(m67, tools, sort_keys=True)
+
+        if prev_60:
+            c60_sum += block_lcp_tokens(prev_60, t60)
+        if prev_67:
+            c67_sum += block_lcp_tokens(prev_67, t67)
+        t60_main_sum += len(t60)
+        t67_main_sum += len(t67)
+        prev_60, prev_67 = t60, t67
+
+        tcs = step.get("tool_calls") or []
+        obs_results = ((step.get("observation") or {}).get("results")) or []
+        if tcs:
+            api_tcs = [
+                {
+                    "id": tc.get("tool_call_id", f"c_{idx}_{i}"),
+                    "type": "function",
+                    "function": {
+                        "name": tc.get("function_name", "run_shell"),
+                        "arguments": json.dumps(tc.get("arguments") or {}, ensure_ascii=False, sort_keys=True),
+                    },
+                }
+                for i, tc in enumerate(tcs)
+            ]
+            hist_60.append({"role": "assistant", "content": step.get("message") or "", "tool_calls": api_tcs})
+            hist_67.append({"role": "assistant", "content": step.get("message") or "", "tool_calls": api_tcs})
+            for i, tc in enumerate(api_tcs):
+                fn_name = tc["function"]["name"]
+                if fn_name == "update_state":
+                    raw_args = tcs[i].get("arguments") if i < len(tcs) else {}
+                    if isinstance(raw_args, dict):
+                        mem_60.apply_delta(raw_args)
+                        mem_67.apply_delta(raw_args)
+                raw_obs = str(obs_results[i].get("content", "")) if i < len(obs_results) else ""
+                if len(raw_obs) > MAX_INLINE_OBS_CHARS:
+                    bm_stub = raw_obs[:1_800] + f"\n...[TRUNCATED: {len(raw_obs)} chars saved to bookmark]...\n" + raw_obs[-1_200:]
+                    mem_60.state["bookmarks"][f"obs_{idx}_{i}"] = {"chars": len(raw_obs), "label": fn_name}
+                    mem_67.state["bookmarks"][f"obs_{idx}_{i}"] = {"chars": len(raw_obs), "label": fn_name}
+                else:
+                    bm_stub = raw_obs
+                hist_60.append({"role": "tool", "tool_call_id": tc["id"], "content": bm_stub})
+                hist_67.append({"role": "tool", "tool_call_id": tc["id"], "content": bm_stub})
+        else:
+            hist_60.append({"role": "assistant", "content": step.get("message") or ""})
+            hist_67.append({"role": "assistant", "content": step.get("message") or ""})
+
+    sim_v67_total_prompt = t67_main_sum + recorded_subcall_prompt
+    main_cal_err_pct = (
+        round(100.0 * (t67_main_sum - recorded_main_prompt) / max(1, recorded_main_prompt), 2)
+        if recorded_main_prompt
+        else None
+    )
+    total_cal_err_pct = (
+        round(100.0 * (sim_v67_total_prompt - recorded_prompt) / max(1, recorded_prompt), 2)
+        if recorded_prompt
+        else None
+    )
+    return {
+        "task_id": task_name,
+        "trajectory_agent_version": traj_ver,
+        "topology": manifest.topology,
+        "hydrated_live_probe": hydrated,
+        "steps": len(agent_steps),
+        "main_steps": len(main_steps),
+        "subcall_steps": len(subcall_steps),
+        "recorded_gateway_prompt_tokens": recorded_prompt,
+        "recorded_main_prompt_tokens": recorded_main_prompt,
+        "subcall_prompt_tokens": recorded_subcall_prompt,
+        "recorded_gateway_completion_tokens": recorded_completion,
+        "sim_v60_prompt_tok": t60_main_sum + recorded_subcall_prompt,
+        "sim_v67_main_prompt_tok": t67_main_sum,
+        "sim_v67_prompt_tok": sim_v67_total_prompt,
+        "calibration_err_pct": main_cal_err_pct,
+        "total_calibration_err_pct": total_cal_err_pct,
+        "v60_uncached_tok": t60_main_sum - c60_sum,
+        "v60_kv_hit_pct": round(100.0 * c60_sum / max(1, t60_main_sum), 2),
+        "v67_uncached_tok": t67_main_sum - c67_sum,
+        "v67_kv_hit_pct": round(100.0 * c67_sum / max(1, t67_main_sum), 2),
+        "v67_s1_masks": s1_masks,
+        "raw_prompt_reduction_pct": round(100.0 * (1.0 - t67_main_sum / max(1, t60_main_sum)), 2),
+        "uncached_reduction_pct": round(100.0 * (1.0 - (t67_main_sum - c67_sum) / max(1, t60_main_sum - c60_sum)), 2),
+    }
+
+
 def run_exp7_replay_v6() -> dict[str, Any]:
     source_label, trials = _discover_replay_trials()
     replays = []
@@ -1235,94 +1422,14 @@ def run_exp7_replay_v6() -> dict[str, Any]:
             continue
 
         instruction, manifest = reconstruct_task_manifest(task_path)
-        route, cards = DecisionRouter(governor=BudgetAndTimeGovernor()).route_initial(instruction, manifest)
-        sys_v6 = build_system_prompt(cards, manifest, route=route)
-        pin_v6 = format_manifest_block(instruction, manifest)
-        pin_v61 = build_v61_progressive_manifest(instruction, manifest)
-        tools = build_base_tools(manifest.is_gui)
-
-        agent_steps = [s for s in td.get("steps", []) if s.get("source") == "agent"]
-        recorded_prompt = sum(int((s.get("metrics") or {}).get("prompt_tokens") or 0) for s in agent_steps)
-        recorded_completion = sum(int((s.get("metrics") or {}).get("completion_tokens") or 0) for s in agent_steps)
-        traj_ver = str((td.get("agent") or {}).get("version") or "unknown")
-
-        mem_60 = MemoryAndLivelockPlane(window_turns=12, is_gui=manifest.is_gui)
-        mem_61 = MemoryAndLivelockPlane(window_turns=12, is_gui=manifest.is_gui)
-        hist_60: list[dict[str, Any]] = []
-        hist_61: list[dict[str, Any]] = []
-        prev_60: list[int] = []
-        prev_61: list[int] = []
-        t60_sum = c60_sum = t61_sum = c61_sum = 0
-        s1_masks = 0
-
-        for idx, step in enumerate(agent_steps, 1):
-            m60 = mem_60.build_messages(system_prompt=sys_v6, pinned_task_block=pin_v6, raw_history=hist_60)
-            assert_no_adjacent_user_roles(m60, context=f"exp7_v60:{task_name}:t{idx}")
-            t60 = token_list_for_request(m60, tools, sort_keys=False)
-
-            m61 = mem_61.build_messages(system_prompt=sys_v6, pinned_task_block=pin_v61, raw_history=hist_61)
-            assert_no_adjacent_user_roles(m61, context=f"exp7_v61:{task_name}:t{idx}")
-            t61 = token_list_for_request(m61, tools, sort_keys=True)
-            if len(t61) >= 16_000:
-                did_m, _ = mask_old_observations_batch(hist_61, keep_recent_turns=4, min_reclaim_tokens=4_000)
-                if did_m:
-                    s1_masks += 1
-                    m61 = mem_61.build_messages(system_prompt=sys_v6, pinned_task_block=pin_v61, raw_history=hist_61)
-                    t61 = token_list_for_request(m61, tools, sort_keys=True)
-            if len(t61) >= 32_000 and mem_61.compact_to_recent(hist_61, keep_recent_turns=4):
-                m61 = mem_61.build_messages(system_prompt=sys_v6, pinned_task_block=pin_v61, raw_history=hist_61)
-                t61 = token_list_for_request(m61, tools, sort_keys=True)
-
-            if prev_60:
-                c60_sum += block_lcp_tokens(prev_60, t60)
-            if prev_61:
-                c61_sum += block_lcp_tokens(prev_61, t61)
-            t60_sum += len(t60)
-            t61_sum += len(t61)
-            prev_60, prev_61 = t60, t61
-
-            tcs = step.get("tool_calls") or []
-            obs_results = ((step.get("observation") or {}).get("results")) or []
-            if tcs:
-                api_tcs = [
-                    {"id": tc.get("tool_call_id", f"c_{idx}_{i}"), "type": "function", "function": {"name": tc.get("function_name", "run_shell"), "arguments": json.dumps(tc.get("arguments") or {}, ensure_ascii=False, sort_keys=True)}}
-                    for i, tc in enumerate(tcs)
-                ]
-                hist_60.append({"role": "assistant", "content": step.get("message") or "", "tool_calls": api_tcs})
-                hist_61.append({"role": "assistant", "content": step.get("message") or "", "tool_calls": api_tcs})
-                for i, tc in enumerate(api_tcs):
-                    raw_obs = str(obs_results[i].get("content", "")) if i < len(obs_results) else ""
-                    if len(raw_obs) > MAX_INLINE_OBS_CHARS:
-                        bm_stub = raw_obs[:1_800] + f"\n...[TRUNCATED: {len(raw_obs)} chars saved to bookmark]...\n" + raw_obs[-1_200:]
-                        mem_60.state["bookmarks"][f"obs_{idx}_{i}"] = {"chars": len(raw_obs), "label": tc["function"]["name"]}
-                        mem_61.state["bookmarks"][f"obs_{idx}_{i}"] = {"chars": len(raw_obs), "label": tc["function"]["name"]}
-                    else:
-                        bm_stub = raw_obs
-                    hist_60.append({"role": "tool", "tool_call_id": tc["id"], "content": bm_stub})
-                    hist_61.append({"role": "tool", "tool_call_id": tc["id"], "content": bm_stub})
-            else:
-                hist_60.append({"role": "assistant", "content": step.get("message") or ""})
-                hist_61.append({"role": "assistant", "content": step.get("message") or ""})
-
-        delta_vs_v2_pct = round(100.0 * (t60_sum - recorded_prompt) / max(1, recorded_prompt), 1) if recorded_prompt else None
-        replays.append({
-            "task_id": task_name,
-            "trajectory_agent_version": traj_ver,
-            "topology": manifest.topology,
-            "steps": len(agent_steps),
-            "recorded_gateway_prompt_tokens": recorded_prompt,
-            "recorded_gateway_completion_tokens": recorded_completion,
-            "sim_v60_prompt_tok": t60_sum,
-            "delta_vs_v2_recorded_pct": delta_vs_v2_pct,
-            "v60_uncached_tok": t60_sum - c60_sum,
-            "v60_kv_hit_pct": round(100.0 * c60_sum / max(1, t60_sum), 2),
-            "v61_prompt_tok": t61_sum,
-            "v61_uncached_tok": t61_sum - c61_sum,
-            "v61_kv_hit_pct": round(100.0 * c61_sum / max(1, t61_sum), 2),
-            "v61_s1_masks": s1_masks,
-            "raw_prompt_reduction_pct": round(100.0 * (1.0 - t61_sum / max(1, t60_sum)), 2),
-            "uncached_reduction_pct": round(100.0 * (1.0 - (t61_sum - c61_sum) / max(1, t60_sum - c60_sum)), 2),
-        })
+        replays.append(
+            replay_single_trajectory_v67(
+                td,
+                task_name=task_name,
+                instruction=instruction,
+                manifest=manifest,
+            )
+        )
     return {"trajectory_source": source_label, "replays": replays}
 
 

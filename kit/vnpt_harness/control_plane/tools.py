@@ -103,8 +103,8 @@ def build_base_tools(is_gui: bool = False) -> list[dict[str, Any]]:
             "function": {
                 "name": "inspect_image",
                 "description": (
-                    "Vision inspect image or 1 PDF page (200 DPI). Optional `box='x1,y1,x2,y2'`. "
-                    "Defaults `use_pro=false` (`v-swift`, auto-escalates to `v-pro` on handwriting/stamps/strikethroughs/blurry digits)."
+                    "Vision inspect image or 1 PDF page (200 DPI), optional box='x1,y1,x2,y2'. "
+                    "Defaults use_pro=false (v-swift, auto-escalates on handwriting/stamps/mismatch); set escalation_reason if use_pro=true."
                 ),
                 "parameters": {
                     "type": "object",
@@ -113,7 +113,8 @@ def build_base_tools(is_gui: bool = False) -> list[dict[str, Any]]:
                         "question": {"type": "string"},
                         "box": {"type": "string", "description": "'x1,y1,x2,y2'"},
                         "page": {"type": "integer", "description": "1-based (default 1)"},
-                        "use_pro": {"type": "boolean", "description": "Default false (auto-escalates)."},
+                        "use_pro": {"type": "boolean", "description": "Default false"},
+                        "escalation_reason": {"type": "string", "description": "Required if use_pro=true"},
                     },
                     "required": ["path", "question"],
                 },
@@ -124,8 +125,8 @@ def build_base_tools(is_gui: bool = False) -> list[dict[str, Any]]:
             "function": {
                 "name": "batch_inspect_documents",
                 "description": (
-                    "Parallel `v-flash` OCR across scanned PDFs/images with `v-pro` (`medium`) escalation for "
-                    "handwriting/stamps/signatures/strikethroughs/✓✗/arithmetic. Writes `/tmp/work/ocr_index.json`."
+                    "Parallel v-flash OCR on scanned PDFs/images with v-pro (medium) escalation for "
+                    "handwriting/stamps/signatures/strikethroughs/✓✗/arithmetic; writes /tmp/work/ocr_index.json."
                 ),
                 "parameters": {
                     "type": "object",

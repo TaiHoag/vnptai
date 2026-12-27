@@ -9,12 +9,37 @@ import os
 import posixpath
 import shlex
 import tempfile
+import weakref
 from pathlib import Path
+from typing import Any
 
 from harbor.environments.base import BaseEnvironment, ExecResult
 
+from .dispatcher import ServiceUnavailableError
+
 MAX_ARGV_BYTES = 60_000
 _CHUNK_RAW_BYTES = 24_000  # 24 KB raw -> 32 KB base64 (well below 128 KB Linux MAX_ARG_STRLEN)
+_HOST_EXEC_HANGS: weakref.WeakKeyDictionary[Any, int] = weakref.WeakKeyDictionary()
+
+
+def _get_host_hangs(env: Any) -> int:
+    try:
+        return int(_HOST_EXEC_HANGS.get(env, 0))
+    except TypeError:
+        return int(getattr(env, "_vnpt_host_exec_hangs", 0) or 0)
+
+
+def _set_host_hangs(env: Any, count: int) -> None:
+    try:
+        if count <= 0:
+            _HOST_EXEC_HANGS.pop(env, None)
+        else:
+            _HOST_EXEC_HANGS[env] = int(count)
+    except TypeError:
+        try:
+            setattr(env, "_vnpt_host_exec_hangs", max(0, int(count)))
+        except Exception:
+            pass
 
 
 async def _upload_chunked_via_exec(env: BaseEnvironment, remote_path: str, data: bytes) -> None:
@@ -122,16 +147,39 @@ async def exec_safe(
     command: str,
     *,
     timeout_sec: int = 90,
+    _host_grace_sec: float = 15.0,
+    _liveness_timeout_sec: float = 8.0,
+    _host_timeout_override: float | None = None,
 ) -> ExecResult:
-    """Run a shell command cleanly (chunking >60 KB commands and catching command timeouts as rc=124)."""
+    """Run a shell command cleanly with a host-side watchdog against hung Docker exec RPCs."""
     eff_timeout = max(5, min(240, int(timeout_sec or 90)))
+    host_timeout = (
+        max(0.02, float(_host_timeout_override))
+        if _host_timeout_override is not None
+        else float(eff_timeout) + max(0.05, float(_host_grace_sec))
+    )
+
+    class _InnerTimeoutError(Exception):
+        pass
+
+    async def _run_inner(cmd_str: str) -> ExecResult:
+        try:
+            return await env.exec(cmd_str, timeout_sec=eff_timeout)
+        except (TimeoutError, asyncio.TimeoutError) as inner_exc:
+            raise _InnerTimeoutError(str(inner_exc)) from inner_exc
+
     try:
         if len(command.encode("utf-8", errors="replace")) > MAX_ARGV_BYTES:
             script_path = "/tmp/work/_cmd.sh"
             await upload_text(env, script_path, command, executable=True)
-            return await env.exec(f"bash {script_path}", timeout_sec=eff_timeout)
-        return await env.exec(command, timeout_sec=eff_timeout)
-    except (TimeoutError, asyncio.TimeoutError) as exc:
+            run_cmd = f"bash {script_path}"
+        else:
+            run_cmd = command
+        res = await asyncio.wait_for(_run_inner(run_cmd), timeout=host_timeout)
+        _set_host_hangs(env, 0)
+        return res
+    except _InnerTimeoutError as exc:
+        _set_host_hangs(env, 0)
         return ExecResult(
             stdout="",
             stderr=(
@@ -141,9 +189,43 @@ async def exec_safe(
             ),
             return_code=124,
         )
+    except (TimeoutError, asyncio.TimeoutError):
+        hangs = _get_host_hangs(env) + 1
+        _set_host_hangs(env, hangs)
+        if hangs >= 2:
+            raise ServiceUnavailableError(
+                f"Container Docker exec wedged ({hangs} consecutive host watchdog cancels; timeout={host_timeout:.1f}s)."
+            )
+        # Run a bounded liveness probe to verify the container/daemon is still responsive.
+        try:
+            probe_res = await asyncio.wait_for(
+                env.exec("true", timeout_sec=5),
+                timeout=max(0.05, float(_liveness_timeout_sec)),
+            )
+            probe_rc = getattr(probe_res, "return_code", 0)
+            if probe_rc != 0:
+                raise ServiceUnavailableError(
+                    f"Container failed post-timeout liveness probe (rc={probe_rc}); failing fast for Harbor retry."
+                )
+        except ServiceUnavailableError:
+            raise
+        except Exception as probe_exc:
+            raise ServiceUnavailableError(
+                f"Container failed post-timeout liveness probe ({type(probe_exc).__name__}: {probe_exc}); "
+                "failing fast for Harbor retry."
+            ) from probe_exc
+        return ExecResult(
+            stdout="",
+            stderr=(
+                f"COMMAND_TIMEOUT (rc=124): Host watchdog canceled hung exec after {host_timeout:.1f}s; "
+                "container liveness OK. Do NOT run slow sequential loops; use bounded batches or `concurrent.futures`."
+            ),
+            return_code=124,
+        )
     except RuntimeError as exc:
         msg = str(exc)
         if "timed out" in msg.lower() or "timeout" in msg.lower():
+            _set_host_hangs(env, 0)
             return ExecResult(
                 stdout="",
                 stderr=(

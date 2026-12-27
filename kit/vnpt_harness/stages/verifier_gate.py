@@ -909,10 +909,7 @@ class PreCommitGate:
 
         rem_sec = self.governor.remaining_sec()
         has_sentinel_warn = any("(sentinel/placeholder)" in w for w in sanity_warnings)
-        is_file_only_plan = (not ext_muts) and (not commit_script)
-        if not staged_issues and not has_sentinel_warn and (
-            rem_sec < 25.0 or (is_file_only_plan and rem_sec < 40.0)
-        ):
+        if rem_sec < 25.0 and not staged_issues and not has_sentinel_warn:
             return (
                 GateVerdict(
                     verdict="APPROVE",
@@ -923,7 +920,7 @@ class PreCommitGate:
                 "symbolic-finalize-fastpath",
             )
 
-        if rem_sec < 55.0:
+        if rem_sec < 40.0:
             critic_tier = "v-swift"
             gate_effort: str | None = None
             gate_max_tok = 2048
