@@ -1,0 +1,2 @@
+User notified to check the OpenAlex terms at https://help.openalex.org/ and to always check the license of retrieved papers for any restrictions.
+Timestamp: 2026-12-27T00:48:00+07:00
