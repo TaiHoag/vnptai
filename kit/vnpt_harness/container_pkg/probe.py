@@ -484,6 +484,462 @@ def _bound_portal_map(
     return bounded
 
 
+_JS_SCRIPT_SRC_RE = re.compile(r"""<script\b[^>]*\bsrc\s*=\s*["']([^"']+\.js(?:\?[^"']*)?)["']""", re.IGNORECASE)
+_JS_API_ROUTE_RE = re.compile(r"""["'`](/api/[A-Za-z0-9_./:-]{1,100})(?:\?[^"'`]*)?["'`]""")
+_JS_MUT_HINT_RE = re.compile(
+    r"""(?:\b(?:POST|PUT|PATCH|DELETE)\b|method\s*:\s*["'](?:POST|PUT|PATCH|DELETE)["']|\.(?:post|put|patch|delete)\s*\()[^;\n]{0,120}["'`](/api/[A-Za-z0-9_./:-]{1,100})["'`]|["'`](/api/[A-Za-z0-9_./:-]{1,100})["'`][^;\n]{0,120}(?:\b(?:POST|PUT|PATCH|DELETE)\b|method\s*:\s*["'](?:POST|PUT|PATCH|DELETE)["'])""",
+    re.IGNORECASE,
+)
+_NAV_SKIP_PATH_RE = re.compile(
+    r"(?:/logout|/dang-xuat|/signout|/login|/signin|/dang-nhap|\.(?:css|js|png|jpg|jpeg|gif|webp|svg|ico|woff2?|ttf|pdf|xlsx|xls|docx|doc|zip|gz|tar)(?:$|[?#])|/(?:download|tai-ve|attachments?|uploads?|files)/)",
+    re.IGNORECASE,
+)
+_MAIL_MSG_LINK_RE = re.compile(r"/mail/([A-Za-z0-9_-]{2,40})(?:$|[?#])", re.IGNORECASE)
+
+
+def _summarize_api_json(payload: Any) -> tuple[int | None, list[str], dict[str, Any]]:
+    meta: dict[str, Any] = {}
+    if isinstance(payload, dict):
+        keys = [str(k) for k in list(payload.keys())[:15]]
+        total: int | None = None
+        for tk in ("total", "count", "totalCount"):
+            if isinstance(payload.get(tk), (int, float)):
+                total = int(payload[tk])
+                meta[tk] = total
+                break
+        for pk in ("offset", "nextOffset", "limit", "page", "pages"):
+            if pk in payload and isinstance(payload[pk], (int, float, type(None))):
+                meta[pk] = payload[pk]
+        if isinstance(payload.get("items"), list):
+            meta["items_len"] = len(payload["items"])
+            if total is None:
+                total = len(payload["items"])
+            if payload["items"] and isinstance(payload["items"][0], dict):
+                meta["item_keys"] = [str(k) for k in list(payload["items"][0].keys())[:14]]
+        return total, keys, meta
+    if isinstance(payload, list):
+        item_keys = [str(k) for k in list(payload[0].keys())[:14]] if payload and isinstance(payload[0], dict) else []
+        if item_keys:
+            meta["item_keys"] = item_keys
+        return len(payload), ["<list>"], meta
+    return None, [], meta
+
+
+def _introspect_spa_apis(
+    fetched: list[tuple[str, dict[str, Any]]],
+    *,
+    cookie_str: str,
+    secrets: list[str],
+    save_dir: Path,
+    deadline: float,
+) -> dict[str, Any]:
+    """Detect SPA (e.g. `mot-trang` app.js), extract /api/* routes, and probe top GET collections."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    js_targets: list[tuple[str, str]] = []  # (origin, js_url)
+    seen_js: set[str] = set()
+    for url, res in fetched:
+        if not res.get("ok"):
+            continue
+        body = str(res.get("body") or "")
+        if not body:
+            continue
+        final_u = str(res.get("final_url") or url)
+        sp = urllib.parse.urlsplit(final_u)
+        if not sp.netloc:
+            continue
+        origin = f"{sp.scheme}://{sp.netloc}"
+        parsed_text = ""
+        try:
+            parsed_text = str(parse_html_structured(body, base_url=final_u).get("text") or "").strip()
+        except Exception:
+            parsed_text = ""
+        looks_spa = (
+            len(parsed_text) < 900
+            or "mot-trang" in body.lower()
+            or 'id="app"' in body.lower()
+            or 'id="root"' in body.lower()
+            or "/api/v1/" in body
+        )
+        if not looks_spa:
+            continue
+        for raw_src in _JS_SCRIPT_SRC_RE.findall(body):
+            full_js = urllib.parse.urljoin(final_u, raw_src.strip())
+            jsp = urllib.parse.urlsplit(full_js)
+            if jsp.netloc == sp.netloc and full_js not in seen_js:
+                seen_js.add(full_js)
+                js_targets.append((origin, full_js))
+                if len(js_targets) >= 2:
+                    break
+        if len(js_targets) >= 2:
+            break
+
+    if not js_targets or time.monotonic() >= deadline:
+        return {}
+
+    js_dir = save_dir / "js"
+    api_dir = save_dir / "api"
+    all_routes: set[str] = set()
+    mutating_routes: set[str] = set()
+    origin_for_route: dict[str, str] = {}
+    js_files_saved: list[str] = []
+
+    for idx, (origin, js_url) in enumerate(js_targets):
+        rem = deadline - time.monotonic()
+        if rem <= 0.4:
+            break
+        r_js = http_get(js_url, session=cookie_str or None, timeout=min(3.0, rem), follow_redirects=True)
+        if not r_js.get("ok") or not r_js.get("body"):
+            continue
+        js_body = _sanitize_portal_text(str(r_js["body"]), secrets)
+        try:
+            js_dir.mkdir(parents=True, exist_ok=True)
+            jname = Path(urllib.parse.urlsplit(js_url).path).name or f"app_{idx}.js"
+            jname = re.sub(r"[^A-Za-z0-9_.-]+", "_", jname)[:60]
+            jp = js_dir / jname
+            jp.write_text(js_body, encoding="utf-8")
+            js_files_saved.append(str(jp))
+        except OSError:
+            pass
+        for rt in _JS_API_ROUTE_RE.findall(js_body):
+            clean_rt = rt.rstrip("/") or rt
+            if "{" in clean_rt or "${" in clean_rt or clean_rt.endswith(("/", ":")):
+                continue
+            all_routes.add(clean_rt)
+            origin_for_route.setdefault(clean_rt, origin)
+        for m1, m2 in _JS_MUT_HINT_RE.findall(js_body):
+            mr = (m1 or m2).strip()
+            if mr:
+                mutating_routes.add(mr)
+
+    if not all_routes:
+        return {"js_files": js_files_saved, "routes": [], "mutating_routes": [], "collections": []}
+
+    # Prioritize /api/v1/me then clean top-level collection endpoints (no dynamic segments).
+    def _route_rank(rt: str) -> tuple[int, int, str]:
+        if rt.endswith("/me"):
+            return (0, 0, rt)
+        segs = [s for s in rt.split("/") if s]
+        is_top = 0 if len(segs) <= 3 else 1
+        return (1, is_top, rt)
+
+    candidate_gets = sorted(all_routes, key=_route_rank)
+    probe_targets: list[tuple[str, str]] = []
+    for rt in candidate_gets:
+        # Skip obvious single-item routes with trailing numeric/code ids
+        last = rt.rsplit("/", 1)[-1]
+        if last.isdigit() or re.fullmatch(r"[A-Z]+-\d+", last):
+            continue
+        probe_targets.append((rt, f"{origin_for_route[rt]}{rt}"))
+        if len(probe_targets) >= 7:
+            break
+
+    collections: list[dict[str, Any]] = []
+    if probe_targets and time.monotonic() < deadline:
+        def _probe_api(item: tuple[str, str]) -> tuple[str, str, dict[str, Any]]:
+            rt, full_u = item
+            rem = max(0.8, min(3.0, deadline - time.monotonic()))
+            return rt, full_u, http_get(full_u, session=cookie_str or None, timeout=rem, follow_redirects=False)
+
+        with ThreadPoolExecutor(max_workers=min(4, len(probe_targets))) as pool:
+            api_results = list(pool.map(_probe_api, probe_targets))
+
+        for idx, (rt, full_u, res) in enumerate(api_results):
+            if not res.get("ok") or not res.get("body"):
+                continue
+            body_s = str(res["body"]).strip()
+            if not body_s.startswith(("{", "[")):
+                continue
+            try:
+                parsed = json.loads(body_s)
+            except Exception:
+                continue
+            total, keys, meta = _summarize_api_json(parsed)
+            saved_p: str | None = None
+            try:
+                api_dir.mkdir(parents=True, exist_ok=True)
+                slug = re.sub(r"[^A-Za-z0-9_-]+", "_", rt.strip("/"))[:50] or f"api_{idx}"
+                sp_out = api_dir / f"{slug}.json"
+                sp_out.write_text(_sanitize_portal_text(body_s[:250_000], secrets), encoding="utf-8")
+                saved_p = str(sp_out)
+            except OSError:
+                saved_p = None
+            collections.append({
+                "route": rt,
+                "url": _sanitize_portal_text(full_u, secrets),
+                "total": total,
+                "keys": keys,
+                "meta": meta,
+                "saved_path": saved_p,
+            })
+
+    catalog = {
+        "js_files": js_files_saved,
+        "routes": sorted(all_routes)[:40],
+        "mutating_routes": sorted(mutating_routes)[:25],
+        "collections": collections,
+        "saved_path": str(save_dir / "api_catalog.json"),
+    }
+    try:
+        save_dir.mkdir(parents=True, exist_ok=True)
+        (save_dir / "api_catalog.json").write_text(json.dumps(catalog, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+    return catalog
+
+
+def _crawl_ssr_nav_pages(
+    portal_map: list[dict[str, Any]],
+    *,
+    already_seen: set[str],
+    cookie_str: str,
+    secrets: list[str],
+    save_dir: Path,
+    deadline: float,
+    max_pages: int = 12,
+) -> list[dict[str, Any]]:
+    """Concurrently crawl up to `max_pages` depth-1 same-origin nav links for SSR skins."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    candidates: list[str] = []
+    seen: set[str] = set(already_seen)
+    for entry in portal_map:
+        for lk in entry.get("links") or []:
+            href = str(lk.get("href") or "").strip() if isinstance(lk, dict) else str(lk or "").strip()
+            if not href or href in seen:
+                continue
+            sp = urllib.parse.urlsplit(href)
+            if sp.scheme not in ("http", "https") or not (sp.hostname or "").lower().endswith(".local"):
+                continue
+            if (sp.hostname or "").lower() == "gui.local":
+                continue
+            if _NAV_SKIP_PATH_RE.search(sp.path or ""):
+                continue
+            if _MAIL_MSG_LINK_RE.search(sp.path or ""):
+                continue
+            seen.add(href)
+            candidates.append(href)
+            if len(candidates) >= max_pages:
+                break
+        if len(candidates) >= max_pages:
+            break
+
+    if not candidates or time.monotonic() >= deadline:
+        return []
+
+    def _fetch_nav(u: str) -> tuple[str, dict[str, Any]]:
+        rem = max(0.8, min(3.0, deadline - time.monotonic()))
+        return u, http_get(u, session=cookie_str or None, timeout=rem, follow_redirects=True)
+
+    with ThreadPoolExecutor(max_workers=min(6, len(candidates))) as pool:
+        results = list(pool.map(_fetch_nav, candidates))
+
+    nav_summary: list[dict[str, Any]] = []
+    for idx, (u, res) in enumerate(results):
+        if not res.get("ok") or not res.get("body"):
+            continue
+        raw_body = _sanitize_portal_text(str(res["body"]), secrets)
+        final_u = _sanitize_portal_text(str(res.get("final_url") or u), secrets)
+        try:
+            parsed = parse_html_structured(raw_body, base_url=final_u)
+            disc = discover_portal_links(raw_body, base_url=final_u)
+        except Exception:
+            continue
+        safe_forms = [
+            {
+                "action": _sanitize_portal_text(str(fm.get("action") or ""), secrets),
+                "method": str(fm.get("method") or "GET").upper(),
+                "inputs": [
+                    str(fl.get("name") or "") for fl in (fm.get("fields") or [])[:12] if isinstance(fl, dict) and fl.get("name")
+                ],
+            }
+            for fm in (disc.get("forms") or [])[:8]
+        ]
+        tables_meta = [
+            {
+                "headers": [str(h)[:30] for h in (tb.get("headers") or [])[:10]],
+                "row_count": len(tb.get("rows") or []),
+            }
+            for tb in (parsed.get("tables") or [])[:5]
+            if isinstance(tb, dict)
+        ]
+        saved_json: str | None = None
+        try:
+            save_dir.mkdir(parents=True, exist_ok=True)
+            sp_json = save_dir / f"nav_{idx:02d}.json"
+            payload = {
+                "url": _sanitize_portal_text(u, secrets),
+                "final_url": final_u,
+                "status": int(res.get("status", 0) or 0),
+                **parsed,
+                "forms": [
+                    {
+                        "action": str(fm.get("action") or ""),
+                        "method": str(fm.get("method") or "GET"),
+                        "fields": [{k: v for k, v in fl.items() if k != "value"} for fl in (fm.get("fields") or [])],
+                    }
+                    for fm in (parsed.get("forms") or [])
+                ],
+            }
+            sp_json.write_text(_sanitize_portal_text(json.dumps(payload, ensure_ascii=False, indent=2), secrets), encoding="utf-8")
+            saved_json = str(sp_json)
+        except OSError:
+            saved_json = None
+        nav_summary.append({
+            "url": _sanitize_portal_text(u, secrets),
+            "title": _sanitize_portal_text(str(parsed.get("title") or ""), secrets)[:80],
+            "tables": tables_meta,
+            "forms": safe_forms,
+            "attachments": len(disc.get("attachments") or []),
+            "saved_json": saved_json,
+        })
+
+    if nav_summary:
+        try:
+            (WORK / "portal_nav_map.json").write_text(json.dumps(nav_summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+    return nav_summary
+
+
+def _dump_mail_inbox(
+    hosts: list[str],
+    portal_map: list[dict[str, Any]],
+    *,
+    cookie_str: str,
+    secrets: list[str],
+    save_dir: Path,
+    deadline: float,
+    max_messages: int = 20,
+) -> dict[str, Any]:
+    """Auto-discover /mail inbox across shop/mail hosts and dump up to `max_messages` messages."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    inbox_candidates: list[str] = []
+    seen_inbox: set[str] = set()
+
+    def _add_inbox(u: str) -> None:
+        if u and u not in seen_inbox:
+            seen_inbox.add(u)
+            inbox_candidates.append(u)
+
+    for entry in portal_map:
+        for lk in entry.get("links") or []:
+            href = str(lk.get("href") or "").strip() if isinstance(lk, dict) else ""
+            if href and urllib.parse.urlsplit(href).path.rstrip("/") in ("/mail", "/inbox", "/mail/inbox"):
+                _add_inbox(href)
+    for h in hosts:
+        hl = h.strip().lower()
+        if hl in ("mail.local", "shop.local"):
+            _add_inbox(f"http://{hl}:8080/mail")
+
+    if not inbox_candidates or time.monotonic() >= deadline:
+        return {}
+
+    msg_urls: list[tuple[str, str]] = []
+    seen_msgs: set[str] = set()
+    active_inbox_url: str | None = None
+
+    for inbox_u in inbox_candidates:
+        rem = deadline - time.monotonic()
+        if rem <= 0.5:
+            break
+        res = http_get(inbox_u, session=cookie_str or None, timeout=min(3.0, rem), follow_redirects=True)
+        if not res.get("ok") or not res.get("body"):
+            continue
+        body_s = _sanitize_portal_text(str(res["body"]), secrets)
+        final_u = str(res.get("final_url") or inbox_u)
+        try:
+            disc = discover_portal_links(body_s, base_url=final_u)
+            parsed = parse_html_structured(body_s, base_url=final_u)
+        except Exception:
+            continue
+        found_here: list[tuple[str, str]] = []
+        for lk in list(disc.get("nav_links") or []) + list(parsed.get("links") or []):
+            href = str(lk.get("url") or lk.get("href") or "").strip()
+            if not href or href in seen_msgs:
+                continue
+            sp = urllib.parse.urlsplit(href)
+            m = _MAIL_MSG_LINK_RE.search(sp.path or "")
+            if m and m.group(1).lower() not in ("inbox", "sent", "send", "compose", "drafts"):
+                seen_msgs.add(href)
+                found_here.append((m.group(1), href))
+                if len(msg_urls) + len(found_here) >= max_messages:
+                    break
+        if found_here or active_inbox_url is None:
+            active_inbox_url = active_inbox_url or _sanitize_portal_text(final_u, secrets)
+        msg_urls.extend(found_here)
+        if len(msg_urls) >= max_messages:
+            break
+
+    if not active_inbox_url and not msg_urls:
+        return {}
+
+    messages_out: list[dict[str, Any]] = []
+    if msg_urls and time.monotonic() < deadline:
+        def _fetch_msg(item: tuple[str, str]) -> tuple[str, str, dict[str, Any]]:
+            mid, mu = item
+            rem = max(0.8, min(3.0, deadline - time.monotonic()))
+            return mid, mu, http_get(mu, session=cookie_str or None, timeout=rem, follow_redirects=True)
+
+        with ThreadPoolExecutor(max_workers=min(6, len(msg_urls))) as pool:
+            fetched_msgs = list(pool.map(_fetch_msg, msg_urls))
+
+        for mid, mu, res in fetched_msgs:
+            if not res.get("ok") or not res.get("body"):
+                continue
+            raw_m = _sanitize_portal_text(str(res["body"]), secrets)
+            try:
+                p_m = parse_html_structured(raw_m, base_url=mu)
+                d_m = discover_portal_links(raw_m, base_url=mu)
+            except Exception:
+                continue
+            atts = [
+                {
+                    "url": _sanitize_portal_text(str(a.get("url") or ""), secrets),
+                    "text": _sanitize_portal_text(str(a.get("text") or ""), secrets)[:80],
+                }
+                for a in (d_m.get("attachments") or [])[:10]
+                if isinstance(a, dict) and a.get("url")
+            ]
+            messages_out.append({
+                "id": mid,
+                "url": _sanitize_portal_text(mu, secrets),
+                "title": _sanitize_portal_text(str(p_m.get("title") or ""), secrets)[:140],
+                "text": _sanitize_portal_text(str(p_m.get("text") or ""), secrets)[:4000],
+                "attachments": atts,
+                "forms": [
+                    {
+                        "action": _sanitize_portal_text(str(fm.get("action") or ""), secrets),
+                        "method": str(fm.get("method") or "GET").upper(),
+                        "inputs": [str(fl.get("name") or "") for fl in (fm.get("fields") or [])[:12] if isinstance(fl, dict) and fl.get("name")],
+                    }
+                    for fm in (d_m.get("forms") or [])[:4]
+                ],
+            })
+
+    inbox_payload = {
+        "inbox_url": active_inbox_url,
+        "count": len(messages_out),
+        "messages": messages_out,
+        "saved_path": str(save_dir / "mail_inbox.json"),
+    }
+    try:
+        save_dir.mkdir(parents=True, exist_ok=True)
+        (save_dir / "mail_inbox.json").write_text(json.dumps(inbox_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+    return {
+        "inbox_url": active_inbox_url,
+        "count": len(messages_out),
+        "saved_path": str(save_dir / "mail_inbox.json"),
+        "messages": [
+            {"id": m["id"], "url": m["url"], "title": m["title"], "attachments": len(m["attachments"])}
+            for m in messages_out[:20]
+        ],
+    }
+
+
 def _probe_biz_http_readiness(
     hosts: list[str],
     instruction_urls: list[str],
@@ -492,8 +948,9 @@ def _probe_biz_http_readiness(
     timeout_sec: float = PORTAL_MAP_TIMEOUT_SEC,
     max_urls: int = PORTAL_MAP_MAX_URLS,
     extracted_dir: Path | None = None,
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Verify distinct .local URLs return 2xx without /login redirect and build portal_map."""
+    deep_discover: bool = True,
+) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
+    """Verify distinct .local URLs return 2xx without /login redirect, build portal_map, and run bounded SPA/SSR/Mail discovery."""
     from concurrent.futures import ThreadPoolExecutor
 
     cookie_path = session_path if session_path is not None else Path("/app/.session")
@@ -580,6 +1037,45 @@ def _probe_biz_http_readiness(
             _build_portal_map_entry(url, res, secrets, saved_html=saved_html, saved_json=saved_json)
         )
 
+    spa_api_catalog: dict[str, Any] = {}
+    nav_pages: list[dict[str, Any]] = []
+    mail_inbox: dict[str, Any] = {}
+    if deep_discover and fetched:
+        deep_deadline = time.monotonic() + 8.0
+        try:
+            spa_api_catalog = _introspect_spa_apis(
+                fetched,
+                cookie_str=cookie_str if has_cookie else "",
+                secrets=secrets,
+                save_dir=save_dir,
+                deadline=deep_deadline,
+            )
+        except Exception:
+            spa_api_catalog = {}
+        try:
+            already_seen = {u for u, _ in fetched} | {str(c.get("final_url") or "") for c in checks}
+            nav_pages = _crawl_ssr_nav_pages(
+                portal_map,
+                already_seen=already_seen,
+                cookie_str=cookie_str if has_cookie else "",
+                secrets=secrets,
+                save_dir=save_dir,
+                deadline=deep_deadline,
+            )
+        except Exception:
+            nav_pages = []
+        try:
+            mail_inbox = _dump_mail_inbox(
+                hosts,
+                portal_map,
+                cookie_str=cookie_str if has_cookie else "",
+                secrets=secrets,
+                save_dir=save_dir,
+                deadline=deep_deadline,
+            )
+        except Exception:
+            mail_inbox = {}
+
     all_ok = bool(checks) and all(c["ok"] for c in checks)
     readiness = {
         "ok": all_ok,
@@ -587,7 +1083,7 @@ def _probe_biz_http_readiness(
         "checked_count": len(checks),
         "endpoints": checks,
     }
-    return readiness, portal_map
+    return readiness, portal_map, spa_api_catalog, nav_pages, mail_inbox
 
 
 def _check_frame_nonblank(env: dict[str, str]) -> tuple[bool, float | None]:
@@ -1039,12 +1535,15 @@ def main() -> None:
 
     # Stage 2 live readiness checks (+ Stage 1 BIZ_HTTP portal pre-discovery).
     portal_map: list[dict[str, Any]] = []
+    spa_api_catalog: dict[str, Any] = {}
+    nav_pages: list[dict[str, Any]] = []
+    mail_inbox: dict[str, Any] = {}
     if topology == "GUI_HTTP":
         readiness: dict[str, Any] = _probe_gui_http_readiness()
     elif topology == "GUI_X11":
         readiness = _probe_gui_x11_readiness()
     elif topology == "BIZ_HTTP":
-        readiness, portal_map = _probe_biz_http_readiness(hosts, instruction_urls)
+        readiness, portal_map, spa_api_catalog, nav_pages, mail_inbox = _probe_biz_http_readiness(hosts, instruction_urls)
     else:
         readiness = {"ok": True, "mode": "CLI_DATA"}
 
@@ -1103,6 +1602,9 @@ def main() -> None:
         "policy_docs": policy_summary,
         "xlsx_docs": xlsx_summary,
         "portal_map": bounded_portal_map,
+        "spa_api_catalog": spa_api_catalog,
+        "nav_pages": nav_pages[:12],
+        "mail_inbox": mail_inbox,
         "probe_elapsed_sec": round(time.monotonic() - t0, 3),
         "capabilities": {
             "python": {

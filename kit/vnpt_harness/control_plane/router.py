@@ -216,16 +216,16 @@ class DecisionRouter:
         allow_pro_escalation: bool = True,
         commit_mode: str = "readonly",
         has_pending_mutations: bool = False,
+        gate_approved: bool = False,
         livelock_count: int = 0,
         pro_rescue_turns: int = 0,
         max_pro_rescues: int = MAX_MAIN_LOOP_PRO_RESCUES,
         last_tool_name: str = "",
     ) -> tuple[str, bool, str | None]:
-        """v6 Pro-First turn selection: ALWAYS `v-pro`, with smart latency-aware `reasoning_effort`.
+        """v6.6 Pro-First turn selection: `v-pro` brain; `v-swift` only for post-approve wrap-up & GUI nav.
 
-        NEVER returns `v-flash`. Uses `medium` on Turn 0, error/livelock/gate recovery, GUI decisions,
-        and synthesis checkpoints; uses crisp `low` (~4-7s) on routine sequential inspection turns so
-        complex tasks stay well under the 600s wall clock while preserving full `v-pro` accuracy.
+        NEVER returns `v-flash`. Non-GUI `extract_solve` turns ALWAYS stay on `v-pro` so `v-swift`
+        cannot truncate or introduce split-brain bugs when authoring `/tmp/work/solver.py`.
         """
         _ = (approx_prompt_chars, allow_pro_escalation, pro_rescue_turns, max_pro_rescues)
         hard_livelock = bool(livelock_alert) and not str(livelock_alert).startswith("BATCHING NUDGE")
@@ -239,32 +239,24 @@ class DecisionRouter:
         if hard_livelock or consecutive_errors >= 1 or consecutive_semantic_errors >= 1 or livelock_count >= 1:
             return "v-pro", False, "medium"
 
-        # 3. Post-commit wrap-up: pending mutations keep `medium`; finished wrap-up uses fast `low`.
+        # 3. Post-commit / post-approve wrap-up: pending mutations keep `v-pro:medium`; finished readback/finish uses fast `v-swift`.
         is_gui = bool(route and route.topology in ("GUI_X11", "GUI_HTTP"))
-        if commit_mode == "full_commit" and not is_gui:
-            return "v-pro", False, ("medium" if has_pending_mutations else "low")
+        if (commit_mode == "full_commit" or gate_approved) and not is_gui:
+            return ("v-pro", False, "medium") if has_pending_mutations else ("v-swift", False, None)
 
-        # 4. GUI tasks: full `medium` visual reasoning by default; fast `low` only after pure reversible scroll/nav batches.
+        # 4. GUI tasks: `v-pro:medium` owns planning, sweep reading, crop zooms, and commits;
+        #    `v-swift` (~2.5s) handles rapid sequential reversible navigation steps.
         if is_gui:
             if last_tool_name == "gui_act_reversible" and step_idx > 0:
-                return "v-pro", False, "low"
+                return "v-swift", False, None
             return "v-pro", False, "medium"
 
-        # 5. Standard CLI / BIZ_HTTP turns:
-        #    Turn 0 (initial plan) -> `medium`.
-        #    Simple EASY no-policy tasks -> `low` after Turn 0.
-        #    Policy/Medium/Hard tasks -> `low` on routine rapid shell/bookmark reads, upgrading to `medium`
-        #    after visual extraction (`inspect_image`/`batch_inspect_documents`/`summarize_large_doc`) or
-        #    on synthesis cadence (every 3rd step) so solver authoring & plan submission get full `medium` reasoning!
+        # 5. Standard CLI / BIZ_HTTP turns: keep `v-pro` throughout (zero `v-swift` split-brain).
         if step_idx == 0:
             return "v-pro", False, "medium"
         if route is not None and route.default_effort == "low":
-            return "v-pro", False, "low"
-        if last_tool_name in ("inspect_image", "batch_inspect_documents", "summarize_large_doc"):
-            return "v-pro", False, "medium"
-        if step_idx % 5 == 0:
-            return "v-pro", False, "medium"
-        return "v-pro", False, "low"
+            return ("v-pro", False, "medium") if (step_idx % 3 == 0) else ("v-pro", False, "low")
+        return "v-pro", False, "medium"
 
     def decide_gate_recovery(
         self,

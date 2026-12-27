@@ -182,6 +182,7 @@ def build_system_prompt(
         "- `fetch-file <url> --out /tmp/work/extracted/<name>` (download email/portal attachments cleanly)\n"
         "- `xlsx-dump <file.xlsx>` (rows have `row['cols']['A']` AND `row['cells']['A2']`)\n"
         "- `xlsx-patch <src.xlsx> <dst.xlsx> --updates-file <updates.json>` (edits templates preserving styles/formulas — NEVER hack XLSX XML with zipfile)\n"
+        "- `xlsx-create <dst.xlsx> --spec-file <spec.json>` (or `from _ooxml import create_xlsx` — creates brand-new multi-sheet `.xlsx` with formulas + LibreOffice recalc)\n"
         "- `docx-text <file.docx>` | `xml-dump <file.xml>` | `hex-dump <legacy_file>` | `pdf-pages <file.pdf> --dpi 180 --pages 1-5`"
     )
 
@@ -198,7 +199,9 @@ def build_system_prompt(
         workflow_rules = (
             "1. **E3 Input Protection:** NEVER modify/delete/add files under protected dirs "
             f"({dirs_note}) or `/app/.session` / `/app/.gui_token`.\n"
-            "2. **Visual-Action Protocol:** Start with `gui_observe` (crisp 50/100px ruler). Use `gui_crop_zoom` at 1:1 "
+            "2. **Visual-Action Protocol:** Start with `gui_observe` (crisp 50/100px ruler). Use `gui_capture_sweep` "
+            "to capture multi-page browser PDFs or scrollable item tables in ONE tool call (pass `rotate_deg=90/180/270` "
+            "if a PDF page renders sideways/upside-down instead of clicking browser rotate buttons!). Use `gui_crop_zoom` at 1:1 "
             "to read stamps, signatures, handwritten numbers, dates, and small buttons. Batch reversible steps "
             "(click row/tab, fill fields with `clear_first: true`, scroll `dy>0` DOWN / `dy<0` UP) in `gui_act_reversible`.\n"
             f"{gui_isolation_note}"
@@ -332,6 +335,63 @@ def format_manifest_block(instruction: str, manifest: EnvManifest) -> str:
     portal_map = getattr(manifest, "portal_map", None)
     if portal_map:
         block += _format_portal_map_section(list(portal_map), max_chars=3_200) + "\n\n"
+
+    # Bounded Stage 1 deep-discovery sections (<= 2,500 chars combined).
+    deep_parts: list[str] = []
+    spa_cat = getattr(manifest, "spa_api_catalog", None) or {}
+    if isinstance(spa_cat, dict) and (spa_cat.get("collections") or spa_cat.get("routes")):
+        spa_lines = [
+            "### PRE-DISCOVERED SPA API CATALOG (`/tmp/work/extracted/api_catalog.json`)",
+            "_JS bundle(s) and top collection endpoints were ALREADY fetched — skip downloading/grepping app.js!_",
+        ]
+        if spa_cat.get("js_files"):
+            spa_lines.append(f"- js_files: {', '.join(str(x) for x in spa_cat['js_files'][:2])}")
+        if spa_cat.get("mutating_routes"):
+            spa_lines.append(f"- mutating_routes: {', '.join(str(x) for x in spa_cat['mutating_routes'][:12])}")
+        for col in (spa_cat.get("collections") or [])[:8]:
+            if isinstance(col, dict):
+                spa_lines.append(
+                    f"- GET `{col.get('url')}` (total={col.get('total')}, keys={col.get('keys', [])[:6]}, saved=`{col.get('saved_path')}`)"
+                )
+        if spa_cat.get("routes"):
+            spa_lines.append(f"- all_routes ({len(spa_cat['routes'])}): {', '.join(str(x) for x in spa_cat['routes'][:18])}")
+        deep_parts.append("\n".join(spa_lines))
+
+    nav_pages = getattr(manifest, "nav_pages", None) or []
+    if nav_pages:
+        nav_lines = [
+            "### PRE-CRAWLED NAV PAGES & FORMS (`/tmp/work/portal_nav_map.json`)",
+            "_Depth-1 SSR pages are ALREADY parsed to JSON — read them directly instead of re-fetching._",
+        ]
+        for np in nav_pages[:10]:
+            if not isinstance(np, dict):
+                continue
+            tb_cnt = len(np.get("tables") or [])
+            fm_strs = [
+                f"{f.get('method', 'GET')} {f.get('action', '')} [{','.join(str(x) for x in (f.get('inputs') or [])[:6])}]"
+                for f in (np.get('forms') or [])[:2]
+                if isinstance(f, dict)
+            ]
+            fm_note = f" forms={'; '.join(fm_strs)}" if fm_strs else ""
+            nav_lines.append(f"- `{np.get('url')}` ({np.get('title', '')[:40]}, tables={tb_cnt}{fm_note}) -> `{np.get('saved_json')}`")
+        deep_parts.append("\n".join(nav_lines))
+
+    mail_inb = getattr(manifest, "mail_inbox", None) or {}
+    if isinstance(mail_inb, dict) and mail_inb.get("count", 0) > 0:
+        ml_lines = [
+            f"### PRE-FETCHED MAIL INBOX ({mail_inb.get('count')} msgs -> `{mail_inb.get('saved_path')}`)",
+            "_Inbox messages and attachment links are ALREADY fetched — do NOT brute-force message IDs!_",
+        ]
+        for m in (mail_inb.get("messages") or [])[:12]:
+            if isinstance(m, dict):
+                ml_lines.append(f"- `{m.get('id')}`: {str(m.get('title') or '')[:60]} (atts={m.get('attachments', 0)}, `{m.get('url')}`)")
+        deep_parts.append("\n".join(ml_lines))
+
+    if deep_parts:
+        deep_blob = "\n\n".join(deep_parts)
+        if len(deep_blob) > 2_500:
+            deep_blob = deep_blob[:2_490].rstrip() + "\n..."
+        block += deep_blob + "\n\n"
 
     if priority_docs:
         shown = priority_docs[:40]

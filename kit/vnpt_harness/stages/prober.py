@@ -46,6 +46,9 @@ class EnvManifest:
     policy_docs: list[dict[str, Any]] = field(default_factory=list)
     xlsx_docs: list[dict[str, Any]] = field(default_factory=list)
     portal_map: list[dict[str, Any]] = field(default_factory=list)
+    spa_api_catalog: dict[str, Any] = field(default_factory=dict)
+    nav_pages: list[dict[str, Any]] = field(default_factory=list)
+    mail_inbox: dict[str, Any] = field(default_factory=dict)
     capabilities: dict[str, Any] = field(default_factory=dict)
     probe_error: str | None = None
     probe_elapsed_sec: float = 0.0
@@ -148,6 +151,9 @@ async def run_prober(
         policy_docs=list(raw.get("policy_docs", [])),
         xlsx_docs=list(raw.get("xlsx_docs", [])),
         portal_map=list(raw.get("portal_map", []) or []),
+        spa_api_catalog=dict(raw.get("spa_api_catalog", {}) or {}),
+        nav_pages=list(raw.get("nav_pages", []) or []),
+        mail_inbox=dict(raw.get("mail_inbox", {}) or {}),
         capabilities=dict(raw.get("capabilities", {})),
         probe_error=probe_error,
         probe_elapsed_sec=float(raw.get("probe_elapsed_sec", 0.0) or 0.0),

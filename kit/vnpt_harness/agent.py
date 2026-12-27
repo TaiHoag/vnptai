@@ -139,6 +139,7 @@ class _LoopState:
     last_solver_path: str = "/tmp/work/solver.py"
     last_solver_output: str = ""
     rejected_staged_hashes: dict[str, str] = field(default_factory=dict)
+    correction_trace: list[dict[str, Any]] = field(default_factory=list)
     step_idx: int = 0
     current_parent_step_id: int | None = None
     current_tool_call_id: str | None = None
@@ -163,6 +164,7 @@ class _ToolOutcome:
     exit_code: int | None = None
     screen_hash: str | None = None
     gui_frame: tuple[str, str] | None = None
+    gui_frames: list[tuple[str, str]] = field(default_factory=list)
 
 
 class VNPTTrack2Agent(BaseAgent):
@@ -189,6 +191,32 @@ class VNPTTrack2Agent(BaseAgent):
     async def setup(self, environment: BaseEnvironment) -> None:
         """Strictly fault-tolerant, instruction-independent setup (preserves Harbor ENV_ERRORS retries)."""
         return
+
+    async def _has_preservable_work(
+        self,
+        env: BaseEnvironment,
+        memory: MemoryAndLivelockPlane,
+        ls: _LoopState,
+    ) -> bool:
+        """Return True when the trial already committed work or staged non-empty deliverables."""
+        if (
+            ls.gate_approved
+            or ls.mutation_batch_ran
+            or ls.single_mutation_calls > 0
+            or bool(memory.state.get("commits"))
+        ):
+            return True
+        try:
+            chk = await env.exec(
+                "python3 -c \"import pathlib; "
+                "has = any(p.is_file() and p.stat().st_size > 0 for d in ('/tmp/work/staged_output', '/app/output') "
+                "if pathlib.Path(d).is_dir() for p in pathlib.Path(d).rglob('*')); "
+                "print('HAS_WORK' if has else 'EMPTY')\"",
+                timeout_sec=10,
+            )
+            return "HAS_WORK" in (chk.stdout or "")
+        except Exception:
+            return False
 
     async def _fast_e3_check(self, env: BaseEnvironment, governor: BudgetAndTimeGovernor) -> str | None:
         """Fast size+mtime_ns E3 check after mutating shell/file steps."""
@@ -604,6 +632,7 @@ class VNPTTrack2Agent(BaseAgent):
             solver_output=ls.last_solver_output,
             require_critic=ls.route.require_stage5_critic,
             input_dirs=ls.manifest.input_dirs,
+            correction_trace=ls.correction_trace,
             parent_step_id=ls.current_parent_step_id,
             parent_tool_call_id=ls.current_tool_call_id,
         )
@@ -671,6 +700,21 @@ class VNPTTrack2Agent(BaseAgent):
         can_retry = governor.can_retry_gate()
         if can_retry:
             governor.consume_gate_retry()
+        ls.correction_trace.append({
+            "attempt": governor.gate_retries,
+            "failure_layer": verdict.failure_layer,
+            "defect": verdict.defect[:500],
+            "fix_hint": verdict.fix_hint[:400],
+            "critic": critic_id,
+        })
+        try:
+            await upload_text(
+                env,
+                "/tmp/work/correction_trace.json",
+                json.dumps(ls.correction_trace, ensure_ascii=False, indent=2),
+            )
+        except Exception:
+            pass
         rec = router.decide_gate_recovery(verdict, manifest=ls.manifest, can_retry=can_retry, critic_id=critic_id)
         governor.record_decision(
             "gate_recovery",
@@ -719,6 +763,41 @@ class VNPTTrack2Agent(BaseAgent):
             b64 = data.pop("annotated_b64", None)
             frame = (f"GUI frame {data.get('frame_id', '')} ({data.get('width')}x{data.get('height')}, hash={data.get('screen_hash', '')}).", b64) if b64 else None
             return _ToolOutcome(obs=json.dumps(data, ensure_ascii=False), screen_hash=data.get("screen_hash"), gui_frame=frame)
+
+        if fn_name == "gui_capture_sweep":
+            t0 = time.monotonic()
+            data = await gui_engine.capture_sweep(
+                env,
+                steps=int(args.get("steps", 4) or 4),
+                key=str(args.get("key", "pagedown") or "pagedown"),
+                scroll_dy=int(args.get("scroll_dy", 0) or 0),
+                x=int(args["x"]) if args.get("x") is not None else None,
+                y=int(args["y"]) if args.get("y") is not None else None,
+                rotate_deg=int(args.get("rotate_deg", 0) or 0),
+            )
+            governor.record_stage_latency("gui", time.monotonic() - t0)
+            raw_frames = list(data.get("frames") or [])
+            summary_frames: list[dict[str, Any]] = []
+            attached_frames: list[tuple[str, str]] = []
+            for idx, fr in enumerate(raw_frames, start=1):
+                if not isinstance(fr, dict):
+                    continue
+                b64 = fr.pop("annotated_b64", None)
+                summary_frames.append({k: v for k, v in fr.items() if k != "annotated_b64"})
+                if b64 and len(attached_frames) < 4:
+                    attached_frames.append((
+                        f"Sweep frame {idx}/{len(raw_frames)} ({fr.get('frame_id', '')}, {fr.get('width')}x{fr.get('height')}, diff_pct={fr.get('diff_pct')}, rot={data.get('rotate_deg', 0)}).",
+                        str(b64),
+                    ))
+            out_meta = {k: v for k, v in data.items() if k != "frames"}
+            out_meta["frames"] = summary_frames
+            last_hash = summary_frames[-1].get("screen_hash") if summary_frames else None
+            return _ToolOutcome(
+                obs=json.dumps(out_meta, ensure_ascii=False),
+                had_error=not bool(data.get("ok", False)),
+                screen_hash=last_hash,
+                gui_frames=attached_frames,
+            )
 
         if fn_name == "gui_crop_zoom":
             t0 = time.monotonic()
@@ -1079,12 +1158,17 @@ class VNPTTrack2Agent(BaseAgent):
                     recovery_override=ls.active_recovery,
                     commit_mode=ls.commit_mode,
                     has_pending_mutations=pending_mutations,
+                    gate_approved=ls.gate_approved,
                     livelock_count=active_livelock_count,
                     last_tool_name=last_tool_name,
                 )
-                if force_finalize_signal:
+                if force_finalize_signal and tier == "v-pro":
                     effort = "low"
-                turn_max_tokens = 20480 if effort == "xhigh" else (16384 if effort == "medium" else 12288)
+                turn_max_tokens = (
+                    20480
+                    if effort == "xhigh"
+                    else (16384 if effort == "medium" else (12288 if tier == "v-pro" else 4096))
+                )
 
                 messages = memory.build_messages(
                     system_prompt=system_prompt,
@@ -1130,9 +1214,14 @@ class VNPTTrack2Agent(BaseAgent):
                     )
                     overflow_retries_this_turn = 0
                 except _INFRA_PASSTHROUGH as exc:
-                    # Late in the trial (>=420s elapsed or <120s left), never throw away completed work
-                    # or skip Stage 4 post-audit/promotion by crashing with infra_error.
+                    # Late in the trial (>=420s elapsed or <120s left):
+                    # - If RateLimitError hits with ZERO committed/staged work, re-raise so Harbor retries cleanly!
+                    # - Otherwise preserve completed work and proceed to Stage 4 post-audit/promotion.
                     if governor.elapsed_sec() >= 420.0 or governor.remaining_sec() < 120.0:
+                        if isinstance(exc, openai.RateLimitError) and not (
+                            await self._has_preservable_work(environment, memory, ls)
+                        ):
+                            raise
                         governor.termination_reason = "late_trial_timeout_finalize"
                         trajectory.add_message_step(
                             source="system",
@@ -1205,19 +1294,18 @@ class VNPTTrack2Agent(BaseAgent):
                     governor.termination_reason = "no_tool_stop"
                     break
 
-                pending_gui_frame: tuple[str, str] | None = None
+                pending_gui_frames: list[tuple[str, str]] = []
                 step_had_error = False
                 step_had_semantic_error = False
                 livelock_hit: str | None = None
 
-                # Pre-execute parallel inspect_image batches concurrently (up to 3 in flight)
-                # so multi-receipt / multi-page turns run in ~1x latency instead of Nx sequential latency.
+                # Pre-execute parallel inspect_image batches concurrently (up to 2 in flight to avoid 429 storms).
                 inspect_tcs = [
                     tc for tc in res.tool_calls
                     if tc.get("name") == "inspect_image" and not tc.get("parse_error")
                 ]
                 if len(inspect_tcs) >= 2:
-                    _vis_sem = asyncio.Semaphore(3)
+                    _vis_sem = asyncio.Semaphore(2)
 
                     async def _pre_inspect(tc_item: dict[str, Any]) -> None:
                         a_item = tc_item["arguments"]
@@ -1337,7 +1425,7 @@ class VNPTTrack2Agent(BaseAgent):
                         outcome = await self._exec_submit_plan_tool(
                             env=environment, gate=gate, router=router, governor=governor, memory=memory, ls=ls, args=args
                         )
-                    elif manifest.is_gui and fn_name in ("gui_observe", "gui_crop_zoom", "gui_act_reversible", "gui_act_commit"):
+                    elif manifest.is_gui and fn_name in ("gui_observe", "gui_capture_sweep", "gui_crop_zoom", "gui_act_reversible", "gui_act_commit"):
                         outcome = await self._exec_gui_tool(
                             env=environment, dispatcher=dispatcher, gui_engine=gui_engine, governor=governor, memory=memory, ls=ls, fn_name=fn_name, args=args
                         )
@@ -1373,8 +1461,10 @@ class VNPTTrack2Agent(BaseAgent):
                         governor.tool_error_count += 1
                     if outcome.had_semantic_error:
                         step_had_semantic_error = True
-                    if outcome.gui_frame is not None:
-                        pending_gui_frame = outcome.gui_frame
+                    if outcome.gui_frames:
+                        pending_gui_frames = list(outcome.gui_frames)
+                    elif outcome.gui_frame is not None:
+                        pending_gui_frames = [outcome.gui_frame]
 
                     if not ls.finished_by_agent:
                         alert = memory.record_and_check(
@@ -1403,17 +1493,12 @@ class VNPTTrack2Agent(BaseAgent):
                 ls.current_parent_step_id = None
                 ls.current_tool_call_id = None
 
-                if pending_gui_frame is not None and not ls.finished_by_agent:
-                    caption, frame_b64 = pending_gui_frame
-                    raw_history.append(
-                        {
-                            "role": "user",
-                            "content": [
-                                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{frame_b64}"}},
-                                {"type": "text", "text": caption},
-                            ],
-                        }
-                    )
+                if pending_gui_frames and not ls.finished_by_agent:
+                    user_parts: list[dict[str, Any]] = []
+                    for caption, frame_b64 in pending_gui_frames:
+                        user_parts.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{frame_b64}"}})
+                        user_parts.append({"type": "text", "text": caption})
+                    raw_history.append({"role": "user", "content": user_parts})
 
                 consecutive_errors = (consecutive_errors + 1) if step_had_error else 0
                 consecutive_semantic_errors = (consecutive_semantic_errors + 1) if step_had_semantic_error else 0
@@ -1449,7 +1534,6 @@ class VNPTTrack2Agent(BaseAgent):
             unrejected_timeout_rescue = (
                 (not ls.gate_approved)
                 and (not ls.rejected_staged_hashes)
-                and (not manifest.is_gui)
                 and manifest.requires_output_files
             )
             if unrejected_timeout_rescue and not allowed_names:
@@ -1458,7 +1542,6 @@ class VNPTTrack2Agent(BaseAgent):
                 environment,
                 allow_auto_promote=(
                     (ls.gate_approved or unrejected_timeout_rescue)
-                    and not manifest.is_gui
                     and manifest.requires_output_files
                 ),
                 allowed_paths=allowed_names or None,
@@ -1496,6 +1579,7 @@ class VNPTTrack2Agent(BaseAgent):
                     input_write_re=input_write_re,
                     allow_empty_output=allow_empty,
                     capabilities=manifest.capabilities,
+                    correction_trace=ls.correction_trace,
                 )
                 trajectory.add_message_step(
                     source="system",

@@ -321,10 +321,12 @@ class TestMemoryToolsAndRouter(unittest.TestCase):
         self.assertTrue(route.require_stage5_critic)
         self.assertFalse(route.needs_upfront_policy)
 
-        # Every main-loop state returns v-pro (NEVER v-flash or v-swift!).
+        # Main loop uses v-pro:medium for reasoning and fast v-swift only for post-approve/post-commit wrap-up (NEVER v-flash!).
         for kwargs, expected in (
             ({"route": route, "step_idx": 0}, ("v-pro", False, "medium")),
-            ({"route": route, "step_idx": 5, "commit_mode": "full_commit", "has_pending_mutations": False}, ("v-pro", False, "low")),
+            ({"route": route, "step_idx": 4, "last_tool_name": "load_bookmark"}, ("v-pro", False, "medium")),
+            ({"route": route, "step_idx": 5, "commit_mode": "readonly", "gate_approved": True, "has_pending_mutations": False}, ("v-swift", False, None)),
+            ({"route": route, "step_idx": 5, "commit_mode": "full_commit", "has_pending_mutations": False}, ("v-swift", False, None)),
             ({"route": route, "step_idx": 5, "commit_mode": "full_commit", "has_pending_mutations": True}, ("v-pro", False, "medium")),
             ({"route": route, "livelock_alert": "STUCK"}, ("v-pro", False, "medium")),
             ({"route": route, "consecutive_errors": 3}, ("v-pro", False, "medium")),
@@ -651,10 +653,10 @@ class TestMemoryToolsAndRouter(unittest.TestCase):
         gui_route = RouteDecision(topology="GUI_HTTP", difficulty="HARD")
         easy_route = RouteDecision(topology="CLI_DATA", difficulty="EASY", default_effort="low")
 
-        # Non-GUI full_commit with no pending mutations -> v-pro low (NEVER v-flash!).
+        # Non-GUI full_commit with no pending mutations -> fast v-swift (NEVER v-flash!).
         self.assertEqual(
             router.select_turn_tier(route=cli_route, step_idx=5, commit_mode="full_commit", has_pending_mutations=False),
-            ("v-pro", False, "low"),
+            ("v-swift", False, None),
         )
         self.assertEqual(
             router.select_turn_tier(route=cli_route, step_idx=5, commit_mode="full_commit", has_pending_mutations=True),
@@ -665,12 +667,20 @@ class TestMemoryToolsAndRouter(unittest.TestCase):
             ("v-pro", False, "medium"),
         )
         self.assertEqual(
+            router.select_turn_tier(route=gui_route, step_idx=5, commit_mode="readonly", last_tool_name="gui_act_reversible"),
+            ("v-swift", False, None),
+        )
+        self.assertEqual(
             router.select_turn_tier(route=easy_route, step_idx=0, commit_mode="readonly"),
             ("v-pro", False, "medium"),
         )
         self.assertEqual(
-            router.select_turn_tier(route=easy_route, step_idx=2, commit_mode="readonly"),
+            router.select_turn_tier(route=easy_route, step_idx=2, commit_mode="readonly", last_tool_name="run_shell"),
             ("v-pro", False, "low"),
+        )
+        self.assertEqual(
+            router.select_turn_tier(route=cli_route, step_idx=2, commit_mode="readonly", last_tool_name="load_bookmark"),
+            ("v-pro", False, "medium"),
         )
 
     def test_v540_memory_dedup_and_read_cache_expire_after_recent_window(self) -> None:

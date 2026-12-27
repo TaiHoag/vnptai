@@ -19,6 +19,7 @@ import shlex
 from dataclasses import dataclass
 from typing import Any
 
+import openai
 from harbor.environments.base import BaseEnvironment
 
 from ..control_plane.budget import BudgetAndTimeGovernor
@@ -478,6 +479,7 @@ class PreCommitGate:
         solver_output: str = "",
         require_critic: bool = True,
         input_dirs: list[str] | None = None,
+        correction_trace: list[dict[str, Any]] | None = None,
         parent_step_id: int | None = None,
         parent_tool_call_id: str | None = None,
     ) -> tuple[GateVerdict, str]:
@@ -691,7 +693,11 @@ class PreCommitGate:
             "3. SANITY WARNINGS: For every entry in `sanity_warnings`, verify whether zero/null/empty/placeholder is genuinely required by policy or a bug.\n"
             "4. FORMAT & SCHEMA: Check exact output paths, JSON keys/types (plain int vs string), CSV headers/UTF-8, sorting, and exact field formats.\n"
             "5. MUTATIONS & SCOPE: For state-mutating tasks, verify every required portal update / email reply (`to`, `in_reply_to`, exact required labels) "
-            "is explicitly present ONCE in `external_mutations` or `commit_script`, and ZERO out-of-scope records are touched.\n\n"
+            "is explicitly present ONCE in `external_mutations` or `commit_script`, and ZERO out-of-scope records are touched.\n"
+            "6. MANDATORY 2-RECORD COUNTERFACTUAL TRACE: Before deciding, pick 2 concrete edge-case records from `solver_output` "
+            "(e.g. closing-day/period boundary, addendum override, highest/lowest threshold, or out-of-scope decoy) and hand-trace "
+            "each one line-by-line against `policy_docs` and `solver_code`. If `correction_trace` is present, verify every prior defect "
+            "was genuinely fixed in code and not merely silenced.\n\n"
             "GROUNDING RULE: Only REJECT for concrete, verifiable defects (quoting the exact policy clause or code bug). "
             "Do NOT reject for cosmetic/style preferences when math, rules, schema, and scope are genuinely verified.\n"
             "Return ONLY strict JSON:\n"
@@ -713,6 +719,8 @@ class PreCommitGate:
             "staged_issues": staged_issues[:20],
             "policy_docs": policy_docs,
         }
+        if correction_trace:
+            user_payload["correction_trace"] = list(correction_trace)[-5:]
         if commit_script_code:
             user_payload["commit_script_code"] = commit_script_code[:8_000]
         if state.get("confirmed_rules") or state.get("items_status"):
@@ -730,7 +738,10 @@ class PreCommitGate:
 
         rem_sec = self.governor.remaining_sec()
         has_sentinel_warn = any("(sentinel/placeholder)" in w for w in sanity_warnings)
-        if rem_sec < 20.0 and not staged_issues and not has_sentinel_warn:
+        is_file_only_plan = (not ext_muts) and (not commit_script)
+        if not staged_issues and not has_sentinel_warn and (
+            rem_sec < 25.0 or (is_file_only_plan and rem_sec < 40.0)
+        ):
             return (
                 GateVerdict(
                     verdict="APPROVE",
@@ -741,11 +752,17 @@ class PreCommitGate:
                 "symbolic-finalize-fastpath",
             )
 
-        gate_effort = "low" if rem_sec < 55.0 else "medium"
-        gate_max_tok = 4096 if gate_effort == "low" else 8192
+        if rem_sec < 55.0:
+            critic_tier = "v-swift"
+            gate_effort: str | None = None
+            gate_max_tok = 2048
+        else:
+            critic_tier = "v-pro"
+            gate_effort = "medium"
+            gate_max_tok = 8192
         try:
             res = await self.dispatcher.complete(
-                tier="v-pro",
+                tier=critic_tier,
                 messages=[
                     {"role": "system", "content": critic_system},
                     {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False, indent=2)},
@@ -766,6 +783,19 @@ class PreCommitGate:
                         GateVerdict(verdict="APPROVE", failure_layer="NONE", defect="", fix_hint=""),
                         "symbolic-aiguard-fallback",
                     )
+            is_late_transient = isinstance(
+                exc, (openai.RateLimitError, openai.APITimeoutError, openai.APIConnectionError)
+            ) or ("429" in err_s) or ("timed out" in err_s)
+            if (
+                is_late_transient
+                and self.governor.remaining_sec() < 35.0
+                and not staged_issues
+                and not has_sentinel_warn
+            ):
+                return (
+                    GateVerdict(verdict="APPROVE", failure_layer="NONE", defect="", fix_hint=""),
+                    "symbolic-late-429-fallback",
+                )
             raise
 
     async def verify_gui_action(
@@ -843,8 +873,38 @@ class PreCommitGate:
             content_parts.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{context_b64}"}})
         content_parts.append({"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)})
 
+        # Fast-path crosshair check on `v-swift` (~2.5s) ONLY when `item_id` is already pre-planned in
+        # `gui_scope_manifest` with `in_scope=True` and a non-empty decision by `v-pro`.
+        # Any REJECT, malformed JSON, or error escalates immediately to `v-pro` (`medium`).
+        scope_map = state.get("gui_scope_manifest") or {}
+        manifest_entry = scope_map.get(item_id) if (item_id and isinstance(scope_map, dict)) else None
+        pre_planned = bool(
+            isinstance(manifest_entry, dict)
+            and manifest_entry.get("in_scope") is True
+            and str(manifest_entry.get("decision") or "").strip()
+        )
         gui_rem = self.governor.remaining_sec() if self.governor is not None else 300.0
         gui_effort = "low" if gui_rem < 45.0 else "medium"
+        if pre_planned:
+            try:
+                res_sw = await self.dispatcher.complete(
+                    tier="v-swift",
+                    messages=[
+                        {"role": "system", "content": critic_system},
+                        {"role": "user", "content": content_parts},
+                    ],
+                    reasoning_effort=None,
+                    max_tokens=1024,
+                    response_format={"type": "json_object"},
+                    log_subcall_stage="gate_gui_critic_swift",
+                    parent_step_id=parent_step_id,
+                    parent_tool_call_id=parent_tool_call_id,
+                )
+                v_sw = _parse_verdict(res_sw.content)
+                if v_sw.verdict == "APPROVE":
+                    return v_sw, res_sw.response_id
+            except Exception:
+                pass
         try:
             res = await self.dispatcher.complete(
                 tier="v-pro",
