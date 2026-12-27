@@ -235,8 +235,8 @@ class TestStagesAndAgent(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught, len(seeded_neg))
 
     def test_v6_version(self) -> None:
-        self.assertEqual(__version__, "6.1.0")
-        self.assertEqual(self.agent.version(), "6.1.0")
+        self.assertEqual(__version__, "6.6.0")
+        self.assertEqual(self.agent.version(), "6.6.0")
 
     async def test_prober_populates_portal_map_end_to_end(self) -> None:
         portal_entries = [

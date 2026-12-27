@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import posixpath
+import re
 import shlex
 import time
 from typing import Any
@@ -16,11 +18,12 @@ from ..control_plane.dispatcher import ContextOverflowError, ModelDispatcher
 from ..control_plane.memory import MemoryAndLivelockPlane
 from ._json_utils import extract_first_json_object
 
-_DEFAULT_CONCURRENCY = 3
+_DEFAULT_CONCURRENCY = 2
 _DEFAULT_DPI = 150
 _ESCALATE_DPI = 200
 _MAX_PRO_ESCALATIONS = 8
-_MAX_BATCH_PAGES = 36
+_MAX_BATCH_PAGES = 24
+_NATIVE_TEXT_SKIP_CHARS = 120
 
 
 def _parse_json_dict(text: str) -> dict[str, Any]:
@@ -90,6 +93,18 @@ async def _render_pdf_pages(
         return []
 
 
+async def _try_native_pdf_text(env: BaseEnvironment, pdf_path: str) -> str:
+    """Fast 0-LLM pdftotext check to avoid wasting vision RPM on text-rich native PDFs."""
+    cmd = f"pdftotext -layout {shlex.quote(pdf_path)} - 2>/dev/null || true"
+    try:
+        res = await env.exec(cmd, timeout_sec=8)
+        if res.return_code == 0 and res.stdout:
+            return str(res.stdout).strip()
+    except Exception:
+        pass
+    return ""
+
+
 async def run_batch_inspect_documents(
     *,
     env: BaseEnvironment,
@@ -135,19 +150,52 @@ async def run_batch_inspect_documents(
         existing_docs = {}
 
     # Step 1: Expand PDFs into page PNGs (bounded per-PDF & total pages + wall-clock budget).
+    # Native text-rich PDFs that don't match escalation hints are extracted via pdftotext (0 LLM tokens/RPM!).
     t_batch_start = time.monotonic()
     max_batch_sec = min(150.0, max(45.0, governor.remaining_sec() - 200.0))
     eff_max_pages = min(
         max(1, int(max_pages_per_pdf)),
         2 if len(clean_paths) >= 15 else (4 if len(clean_paths) >= 8 else max(1, int(max_pages_per_pdf))),
     )
+    esc_hints = [p.lower() for p in (escalate_patterns or []) if str(p).strip()]
     targets: list[dict[str, Any]] = []
+    native_results: list[dict[str, Any]] = []
     skipped_overflow: list[str] = []
     for src in clean_paths:
         if len(targets) >= _MAX_BATCH_PAGES:
             skipped_overflow.append(src)
             continue
         if src.lower().endswith(".pdf"):
+            prev_rec = existing_docs.get((src, 1))
+            if prev_rec is not None:
+                targets.append({"source": src, "page": 1, "img_path": ""})
+                continue
+            native_txt = await _try_native_pdf_text(env, src)
+            non_ws_len = len("".join(native_txt.split()))
+            src_low = src.lower()
+            txt_low = native_txt.lower()
+            matches_esc = any(h in src_low or h in txt_low for h in esc_hints)
+            if non_ws_len >= _NATIVE_TEXT_SKIP_CHARS and not matches_esc:
+                stem = re.sub(r"[^A-Za-z0-9_-]+", "_", posixpath.splitext(posixpath.basename(src))[0]).strip("_")[:60] or "doc"
+                saved_txt_path = f"/tmp/work/extracted/native_{stem}.txt"
+                try:
+                    await upload_text(env, saved_txt_path, native_txt)
+                except Exception:
+                    saved_txt_path = ""
+                native_results.append({
+                    "source": src,
+                    "page": 1,
+                    "img_path": "",
+                    "ok": True,
+                    "tier": "pdftotext",
+                    "extracted": {
+                        "summary": native_txt[:2000],
+                        "native_text": True,
+                        "total_chars": len(native_txt),
+                        "saved_path": saved_txt_path,
+                    },
+                })
+                continue
             rem_slots = max(1, _MAX_BATCH_PAGES - len(targets))
             pages = await _render_pdf_pages(
                 env,
@@ -166,8 +214,7 @@ async def run_batch_inspect_documents(
         else:
             targets.append({"source": src, "page": 1, "img_path": src})
 
-    esc_hints = [p.lower() for p in (escalate_patterns or []) if str(p).strip()]
-    sem = asyncio.Semaphore(max(1, min(3, int(concurrency))))
+    sem = asyncio.Semaphore(max(1, min(2, int(concurrency))))
 
     flash_system = (
         "Extract factual structured fields from this document page/image.\n"
@@ -219,7 +266,7 @@ async def run_batch_inspect_documents(
             except Exception as exc:
                 return {**item, "ok": False, "tier": "v-flash", "extracted": {"error": f"{type(exc).__name__}: {str(exc)[:120]}"}}
 
-    results = await asyncio.gather(*(_process_one(t) for t in targets))
+    results = list(native_results) + list(await asyncio.gather(*(_process_one(t) for t in targets)))
 
     # Step 2: Selective v-pro escalation for flagged pages/images (handwriting, stamps, strikethrough, ✓/✗).
     escalated_count = 0
@@ -238,7 +285,7 @@ async def run_batch_inspect_documents(
             or (time.monotonic() - t_batch_start) > (max_batch_sec + 30.0)
         ):
             break
-        if not rec.get("ok"):
+        if not rec.get("ok") or rec.get("tier") == "pdftotext":
             continue
         ext = rec.get("extracted") or {}
         text_blob = json.dumps(ext, ensure_ascii=False).lower()

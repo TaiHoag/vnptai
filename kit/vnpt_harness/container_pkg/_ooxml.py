@@ -753,6 +753,250 @@ def dump_docx(path: str | Path) -> str:
     return "\n".join(lines)
 
 
+def _idx_to_col_letters(idx: int) -> str:
+    """Convert 1-based column index (1 -> 'A', 27 -> 'AA') to Excel column letters."""
+    out: list[str] = []
+    n = int(idx)
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        out.append(chr(ord("A") + rem))
+    return "".join(reversed(out)) or "A"
+
+
+def create_xlsx(
+    dst: str | Path,
+    sheets_spec: Any,
+    *,
+    recalc: bool = True,
+) -> dict[str, Any]:
+    """Create a valid multi-sheet `.xlsx` workbook from scratch using pure stdlib + optional LO recalc.
+
+    Accepted `sheets_spec` shapes:
+      - `{"Sheet1": [[val, ...], ...], "Sheet2": [...]}`
+      - `[{"name": "Sheet1", "rows": [[...] | {"A": val, ...}], "col_widths": {"A": 20}}, ...]`
+      - `{"sheets": <either shape above>}`
+    """
+    from xml.sax.saxutils import escape as _xml_esc
+
+    spec = sheets_spec.get("sheets") if isinstance(sheets_spec, dict) and "sheets" in sheets_spec else sheets_spec
+    norm_sheets: list[tuple[str, list[Any], dict[str, float]]] = []
+    if isinstance(spec, dict):
+        for sname, rows in spec.items():
+            norm_sheets.append((str(sname)[:31] or "Sheet1", list(rows or []), {}))
+    elif isinstance(spec, list):
+        for idx, item in enumerate(spec, start=1):
+            if not isinstance(item, dict):
+                continue
+            sname = str(item.get("name") or f"Sheet{idx}")[:31] or f"Sheet{idx}"
+            rows = list(item.get("rows") or [])
+            cw = item.get("col_widths") if isinstance(item.get("col_widths"), dict) else {}
+            norm_sheets.append((sname, rows, {str(k).upper(): float(v) for k, v in cw.items() if str(k).strip()}))
+    else:
+        return {"ok": False, "issues": ["CREATE_XLSX_INVALID_SPEC: expected dict or list of sheets"]}
+
+    if not norm_sheets:
+        return {"ok": False, "issues": ["CREATE_XLSX_EMPTY_SPEC: no sheets supplied"]}
+
+    dst_p = Path(dst)
+    dst_p.parent.mkdir(parents=True, exist_ok=True)
+
+    # Deduplicate sheet names safely (Excel forbids duplicate names and []:*?/\)
+    used_names: set[str] = set()
+    clean_sheets: list[tuple[str, list[Any], dict[str, float]]] = []
+    for idx, (raw_name, rows, cw) in enumerate(norm_sheets, start=1):
+        safe = re.sub(r"[\[\]:*?/\\]", "_", raw_name).strip() or f"Sheet{idx}"
+        safe = safe[:31]
+        cand = safe
+        n = 2
+        while cand.lower() in used_names:
+            suf = f"_{n}"
+            cand = safe[: 31 - len(suf)] + suf
+            n += 1
+        used_names.add(cand.lower())
+        clean_sheets.append((cand, rows, cw))
+
+    def _build_cell_xml(coord: str, val: Any) -> str:
+        if val is None:
+            return ""
+        if isinstance(val, bool):
+            return f'<c r="{coord}" t="b"><v>{1 if val else 0}</v></c>'
+        if isinstance(val, (int, float)):
+            if isinstance(val, float) and (val != val or val in (float("inf"), float("-inf"))):
+                return f'<c r="{coord}" t="inlineStr"><is><t>{_xml_esc(str(val))}</t></is></c>'
+            return f'<c r="{coord}"><v>{val}</v></c>'
+        s_val = str(val)
+        if s_val.startswith("="):
+            return f'<c r="{coord}"><f>{_xml_esc(s_val[1:])}</f></c>'
+        space_attr = ' xml:space="preserve"' if (s_val.startswith(" ") or s_val.endswith(" ") or "\n" in s_val) else ""
+        return f'<c r="{coord}" t="inlineStr"><is><t{space_attr}>{_xml_esc(s_val)}</t></is></c>'
+
+    def _build_sheet_xml(rows: list[Any], col_widths: dict[str, float]) -> bytes:
+        cols_xml = ""
+        if col_widths:
+            col_entries: list[str] = []
+            for col_l, width in sorted(col_widths.items(), key=lambda kv: col_letters_to_idx(kv[0])):
+                cidx = col_letters_to_idx(col_l)
+                if 1 <= cidx <= _MAX_EXCEL_COL and width > 0:
+                    col_entries.append(f'<col min="{cidx}" max="{cidx}" width="{width:.2f}" customWidth="1"/>')
+            if col_entries:
+                cols_xml = "<cols>" + "".join(col_entries) + "</cols>"
+
+        row_chunks: list[str] = []
+        for r_idx, row in enumerate(rows, start=1):
+            cells_xml: list[str] = []
+            if isinstance(row, dict):
+                # Accept {"A": val, ...} or {"row": N, "cells": {...}}
+                actual_r = int(row["row"]) if isinstance(row.get("row"), int) and row["row"] >= 1 else r_idx
+                mapping = row["cols"] if isinstance(row.get("cols"), dict) else (row["cells"] if isinstance(row.get("cells"), dict) else row)
+                pairs: list[tuple[int, str, Any]] = []
+                for k, v in mapping.items():
+                    ks = str(k).strip().upper()
+                    m_cr = _STRICT_CELL_REF_RE.fullmatch(ks)
+                    if m_cr:
+                        cidx = col_letters_to_idx(m_cr.group(1))
+                        coord = f"{m_cr.group(1)}{actual_r}"
+                    elif ks.isalpha():
+                        cidx = col_letters_to_idx(ks)
+                        coord = f"{ks}{actual_r}"
+                    else:
+                        continue
+                    pairs.append((cidx, coord, v))
+                for _, coord, v in sorted(pairs, key=lambda t: t[0]):
+                    cx = _build_cell_xml(coord, v)
+                    if cx:
+                        cells_xml.append(cx)
+                if cells_xml:
+                    row_chunks.append(f'<row r="{actual_r}">' + "".join(cells_xml) + "</row>")
+            elif isinstance(row, (list, tuple)):
+                for c_idx, v in enumerate(row, start=1):
+                    coord = f"{_idx_to_col_letters(c_idx)}{r_idx}"
+                    cx = _build_cell_xml(coord, v)
+                    if cx:
+                        cells_xml.append(cx)
+                if cells_xml:
+                    row_chunks.append(f'<row r="{r_idx}">' + "".join(cells_xml) + "</row>")
+
+        xml_str = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            f'<worksheet xmlns="{MAIN_NS}" xmlns:r="{REL_NS}">'
+            f"{cols_xml}"
+            "<sheetData>"
+            + "".join(row_chunks)
+            + "</sheetData>"
+            "</worksheet>"
+        )
+        return xml_str.encode("utf-8")
+
+    overrides = "".join(
+        f'<Override PartName="/xl/worksheets/sheet{i}.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        for i in range(1, len(clean_sheets) + 1)
+    )
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        '<Override PartName="/xl/styles.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+        f"{overrides}</Types>"
+    ).encode("utf-8")
+
+    root_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+        'Target="xl/workbook.xml"/>'
+        "</Relationships>"
+    ).encode("utf-8")
+
+    sheets_xml = "".join(
+        f'<sheet name="{_xml_esc(sname)}" sheetId="{i}" r:id="rId{i}"/>'
+        for i, (sname, _, _) in enumerate(clean_sheets, start=1)
+    )
+    workbook_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<workbook xmlns="{MAIN_NS}" xmlns:r="{REL_NS}">'
+        f"<sheets>{sheets_xml}</sheets>"
+        "</workbook>"
+    ).encode("utf-8")
+
+    wb_rels_items = "".join(
+        f'<Relationship Id="rId{i}" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+        f'Target="worksheets/sheet{i}.xml"/>'
+        for i in range(1, len(clean_sheets) + 1)
+    )
+    styles_rid = len(clean_sheets) + 1
+    wb_rels_items += (
+        f'<Relationship Id="rId{styles_rid}" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" '
+        'Target="styles.xml"/>'
+    )
+    wb_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        f"{wb_rels_items}</Relationships>"
+    ).encode("utf-8")
+
+    styles_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<styleSheet xmlns="{MAIN_NS}">'
+        '<fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>'
+        '<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>'
+        '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
+        '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+        '<cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs>'
+        "</styleSheet>"
+    ).encode("utf-8")
+
+    with zipfile.ZipFile(dst_p, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        zout.writestr("[Content_Types].xml", content_types)
+        zout.writestr("_rels/.rels", root_rels)
+        zout.writestr("xl/workbook.xml", workbook_xml)
+        zout.writestr("xl/_rels/workbook.xml.rels", wb_rels)
+        zout.writestr("xl/styles.xml", styles_xml)
+        for i, (_, rows, cw) in enumerate(clean_sheets, start=1):
+            zout.writestr(f"xl/worksheets/sheet{i}.xml", _build_sheet_xml(rows, cw))
+
+    recalced_written = False
+    recalc_checked = False
+    recalc_errors: list[str] = []
+    if recalc and (shutil.which("libreoffice") or shutil.which("soffice")):
+        try:
+            recalc_p = _run_libreoffice_convert(dst_p, RECALC_DIR / "create_wb", timeout_sec=35)
+            if recalc_p is not None:
+                recalc_checked = True
+                ro_audit = audit_xlsx(recalc_p, require_cached_values=False, recalc_check=False)
+                recalc_errors = [
+                    e for e in ro_audit["issues"]
+                    if "XLSX_FORMULA_ERROR" in e or "XLSX_CORRUPT" in e
+                ]
+                if not recalc_errors:
+                    shutil.copy2(recalc_p, dst_p)
+                    recalced_written = True
+        except Exception as exc:
+            recalc_errors.append(f"LIBREOFFICE_RECALC_FAILED: {exc}")
+
+    post = audit_xlsx(dst_p, require_cached_values=recalced_written, recalc_check=False)
+    all_issues = post["issues"] + [e for e in recalc_errors if e not in post["issues"]]
+    return {
+        "ok": len(all_issues) == 0,
+        "dst": str(dst_p),
+        "sheets": [sname for sname, _, _ in clean_sheets],
+        "method": "stdlib_create_xlsx",
+        "recalculated_written": recalced_written,
+        "recalc_checked": recalc_checked,
+        "recalc_errors": recalc_errors,
+        "issues": all_issues,
+        "formula_cells": post["formula_cells"],
+        "uncached_formula_cells": post["uncached_formula_cells"],
+    }
+
+
 __all__ = [
     "ERROR_TOKENS",
     "MAIN_NS",
@@ -760,6 +1004,7 @@ __all__ = [
     "W_NS",
     "audit_xlsx",
     "col_letters_to_idx",
+    "create_xlsx",
     "dump_docx",
     "dump_xlsx",
     "patch_xlsx",

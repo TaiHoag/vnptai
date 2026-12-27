@@ -955,9 +955,10 @@ class MemoryAndLivelockPlane:
         while active_turns and active_turns[0][0].get("role") in ("tool", "user"):
             active_turns = active_turns[1:]
 
-        # Keep at most the latest 2 screenshots on GUI tasks (1 on non-GUI) to bound vision tokens.
+        # Anti-"Clicking the Past" (arXiv:2612.33907): retain ONLY the latest single frame turn in prefill
+        # so stale screenshots never pull GUI click coordinates toward old element locations.
         img_turns = [idx for idx, group in enumerate(active_turns) if any(_has_image_part(m.get("content")) for m in group)]
-        keep_img_count = 2 if self.is_gui else 1
+        keep_img_count = 1
         keep_img_turns = set(img_turns[-keep_img_count:]) if img_turns else set()
         latest_wf_turn_by_path: dict[str, int] = {}
         for idx, group in enumerate(active_turns):

@@ -96,7 +96,7 @@ class BudgetAndTimeGovernor:
             return "EMERGENCY_FLUSH"
         if elapsed >= 540.0 * scale:
             return "FINALIZE"
-        if elapsed >= 420.0 * scale:
+        if elapsed >= 330.0 * scale:
             return "CONVERGE"
         return "NORMAL"
 

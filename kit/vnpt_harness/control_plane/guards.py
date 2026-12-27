@@ -92,7 +92,7 @@ _STAGED_SHELL_WRITE_RE = re.compile(
     r"(?:>>?\s*['\"]?/tmp/work/staged_output/|\b(?:cp|mv|tee|install)\b[^|;&\n]+/tmp/work/staged_output/)",
     flags=re.I,
 )
-_XLSX_PATCH_CALL_RE = re.compile(r"\b(?:xlsx-patch|patch_xlsx)\b", flags=re.I)
+_XLSX_PATCH_CALL_RE = re.compile(r"\b(?:xlsx-patch|patch_xlsx|xlsx-create|create_xlsx)\b", flags=re.I)
 _XLSX_HINT_RE = re.compile(r"(?:\.xlsx\b|xl/worksheets/|xl/sharedStrings\.xml)", flags=re.I)
 _XLSX_XML_HACK_RE = re.compile(
     r"(?:xl/worksheets/|xl/sharedStrings\.xml|\bsharedStrings\b|\bxml\.etree\b|\bElementTree\b|\betree\.Element\b)",
@@ -619,8 +619,11 @@ def check_manual_xlsx_xml_hack(text: str) -> str | None:
     if has_zipfile and _XLSX_XML_HACK_RE.search(cleaned) and _XLSX_ZIP_WRITE_RE.search(cleaned):
         return (
             "BLOCKED (OOXML GUARD): Do NOT hand-edit `.xlsx` files via `zipfile` + `xml.etree`/`sharedStrings` "
-            "(high risk of workbook corruption). Write your updates JSON and run: "
-            "`python3 /tmp/work/extract.py xlsx-patch <tpl.xlsx> <out.xlsx> --updates-json @/tmp/work/updates.json`."
+            "(high risk of workbook corruption). For template edits use: "
+            "`python3 /tmp/work/extract.py xlsx-patch <tpl.xlsx> <out.xlsx> --updates-json @/tmp/work/updates.json`; "
+            "for brand-new multi-sheet workbooks use: "
+            "`python3 /tmp/work/extract.py xlsx-create <out.xlsx> --spec-file /tmp/work/spec.json` "
+            "(or `from _ooxml import create_xlsx` in Python)."
         )
     return None
 

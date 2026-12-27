@@ -238,12 +238,13 @@ class TestContainerPkg(unittest.TestCase):
                 }
 
             with patch.object(probe_mod, "http_get", side_effect=_fake_http_get):
-                readiness, pmap = probe_mod._probe_biz_http_readiness(
+                readiness, pmap, *_ = probe_mod._probe_biz_http_readiness(
                     hosts=["shop.local"],
                     instruction_urls=["http://shop.local:8080/orders"],
                     session_path=sess_file,
                     timeout_sec=10.0,
                     extracted_dir=Path(td) / "extracted",
+                    deep_discover=False,
                 )
             self.assertTrue(readiness["ok"])
             self.assertTrue(readiness["has_session_cookie"])
@@ -312,7 +313,7 @@ class TestContainerPkg(unittest.TestCase):
                 }
 
             with patch.object(probe_mod, "http_get", side_effect=_fake_http_get):
-                readiness, pmap = probe_mod._probe_biz_http_readiness(
+                readiness, pmap, *_ = probe_mod._probe_biz_http_readiness(
                     hosts=["mail.local", "shop.local"],
                     instruction_urls=["http://mail.local:8080/mail", "http://shop.local:8080/missing"],
                     session_path=sess_file,
@@ -575,7 +576,7 @@ class TestContainerPkg(unittest.TestCase):
                 return {"status": 200, "ok": True, "final_url": url, "is_login_redirect": False, "body": raw_html}
 
             with patch.object(probe_mod, "http_get", side_effect=_fake_get):
-                _, pmap = probe_mod._probe_biz_http_readiness(
+                _, pmap, *_ = probe_mod._probe_biz_http_readiness(
                     hosts=["erp.local"],
                     instruction_urls=["http://erp.local:8080/"],
                     extracted_dir=ext_dir,

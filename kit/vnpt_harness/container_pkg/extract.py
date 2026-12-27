@@ -27,7 +27,7 @@ from _http_client import (
     http_get,
     parse_html_structured,
 )
-from _ooxml import audit_xlsx, dump_docx, dump_xlsx, patch_xlsx
+from _ooxml import audit_xlsx, create_xlsx, dump_docx, dump_xlsx, patch_xlsx
 from _utils import sha256_file as _sha256_file
 from _xml_extract import extract_xml, xml_schema_summary
 
@@ -86,6 +86,18 @@ def cmd_xlsx_patch(args: argparse.Namespace) -> None:
         from_scratch=bool(args.from_scratch),
     )
     print(json.dumps(res, ensure_ascii=False))
+
+
+def cmd_xlsx_create(args: argparse.Namespace) -> None:
+    try:
+        spec = _load_json_arg(args.spec_json, args.spec_file)
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": f"Invalid spec JSON: {exc}"}, ensure_ascii=False))
+        sys.exit(1)
+    res = create_xlsx(dst=args.dst, sheets_spec=spec, recalc=not bool(args.no_recalc))
+    print(json.dumps(res, ensure_ascii=False))
+    if not res.get("ok"):
+        sys.exit(1)
 
 
 def cmd_docx_text(args: argparse.Namespace) -> None:
@@ -1256,6 +1268,13 @@ def main() -> None:
     xp.add_argument("--sheet", default="")
     xp.add_argument("--from-scratch", action="store_true")
     xp.set_defaults(func=cmd_xlsx_patch)
+
+    xc = sub.add_parser("xlsx-create")
+    xc.add_argument("dst")
+    xc.add_argument("--spec-json", default="")
+    xc.add_argument("--spec-file", default="")
+    xc.add_argument("--no-recalc", action="store_true")
+    xc.set_defaults(func=cmd_xlsx_create)
 
     dx = sub.add_parser("docx-text")
     dx.add_argument("path")

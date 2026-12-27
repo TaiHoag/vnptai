@@ -204,8 +204,11 @@ class GUIEngine:
                 return b
         return None
 
-    async def capture(self, env: BaseEnvironment) -> dict[str, Any]:
-        res = await env.exec("python3 /tmp/work/gui_driver.py capture", timeout_sec=30)
+    async def capture(self, env: BaseEnvironment, *, rotate_deg: int = 0) -> dict[str, Any]:
+        cmd = "python3 /tmp/work/gui_driver.py capture"
+        if rotate_deg:
+            cmd += f" --rotate-deg {int(rotate_deg)}"
+        res = await env.exec(cmd, timeout_sec=30)
         data = _parse_json_obj(res.stdout or "")
         if not data:
             return {
@@ -215,6 +218,41 @@ class GUIEngine:
                 )
             }
         self._update_cached_frame(data)
+        return data
+
+    async def capture_sweep(
+        self,
+        env: BaseEnvironment,
+        *,
+        steps: int = 4,
+        key: str = "pagedown",
+        scroll_dy: int = 0,
+        x: int | None = None,
+        y: int | None = None,
+        rotate_deg: int = 0,
+    ) -> dict[str, Any]:
+        """Capture 1..6 sequential paged/scrolled frames in a single container call."""
+        cmd = (
+            f"python3 /tmp/work/gui_driver.py sweep --steps {max(1, min(6, int(steps or 4)))} "
+            f"--key {shlex.quote(str(key or 'pagedown'))} --scroll-dy {int(scroll_dy or 0)} "
+            f"--rotate-deg {int(rotate_deg or 0)}"
+        )
+        if x is not None and y is not None:
+            cmd += f" --x {int(x)} --y {int(y)}"
+        res = await env.exec(cmd, timeout_sec=60)
+        data = _parse_json_obj(res.stdout or "")
+        if not data or not data.get("frames"):
+            return {
+                "ok": False,
+                "error": (
+                    f"gui_driver sweep failed: rc={res.return_code} "
+                    f"stderr={(res.stderr or '')[:300]} stdout={(res.stdout or '')[:300]}"
+                ),
+                "frames": [],
+            }
+        last_frame = data["frames"][-1]
+        if isinstance(last_frame, dict):
+            self._update_cached_frame(last_frame)
         return data
 
     async def crop_zoom(

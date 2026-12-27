@@ -1,7 +1,7 @@
 # Modality: Unified GUI Workflow (GUI-Desktop & GUI-X11)
 
 - **Two GUI stacks, one protocol**:
-  - **GUI-Desktop (HTTP `/v1/action`)**: Interact via `gui_observe`, `gui_crop_zoom`, `gui_act_reversible`, `gui_act_commit`. Remember isolated desktop containers may hold PDFs/emails/attachments viewable only inside the browser window — scroll and inspect thoroughly (use `gui_crop_zoom` for small text, stamps, or tables).
+  - **GUI-Desktop (HTTP `/v1/action`)**: Interact via `gui_observe`, `gui_capture_sweep`, `gui_crop_zoom`, `gui_act_reversible`, `gui_act_commit`. Remember isolated desktop containers may hold PDFs/emails/attachments viewable only inside the browser window — use **`gui_capture_sweep`** to read multi-page PDFs or long tables in ONE tool call (pass `rotate_deg=90/180/270` if rendered sideways/upside-down instead of clicking browser rotate buttons!), and use `gui_crop_zoom` for small text, stamps, or tables.
   - **GUI-X11 (`DISPLAY=:99`)**: Native desktop document viewer and form apps. Verify window readiness and non-blank frame before acting. Submit forms cleanly with `Return` when appropriate after verifying field contents.
 - **Scroll convention (critical)**: **`dy > 0` = scroll DOWN**, **`dy < 0` = scroll UP** on both HTTP and X11 stacks. Avoid right-clicking on the bottom taskbar area.
 - **Direct vision & ruler discipline**: Actions already return the updated screenshot with crisp 50/100px coordinate rulers — skip redundant `gui_observe`. Use exact `(x, y)` coordinates read from the ruler (or `gui_crop_zoom` for tight buttons/small text). Open dropdowns/comboboxes in one step, inspect the menu, then click the target option (never guess blind arrow counts).

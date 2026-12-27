@@ -662,11 +662,59 @@ def _settle_and_capture_bytes(mode: str) -> tuple[bytes, float]:
     return prev, round(SETTLE_INITIAL_SEC + (time.monotonic() - t_start), 3)
 
 
+def _rotate_rgb(w: int, h: int, rgb: bytearray, deg: int) -> tuple[int, int, bytearray]:
+    """Pure-stdlib lossless clockwise rotation (0, 90, 180, 270 degrees) for RGB buffers."""
+    d = int(deg or 0) % 360
+    if d == 0 or w <= 0 or h <= 0:
+        return w, h, rgb
+    if d == 180:
+        out = bytearray(len(rgb))
+        row_b = w * 3
+        for y in range(h):
+            src_row = rgb[y * row_b : (y + 1) * row_b]
+            dst_off = (h - 1 - y) * row_b
+            for x in range(w):
+                si = x * 3
+                di = dst_off + (w - 1 - x) * 3
+                out[di] = src_row[si]
+                out[di + 1] = src_row[si + 1]
+                out[di + 2] = src_row[si + 2]
+        return w, h, out
+    if d == 90:
+        nw, nh = h, w
+        out = bytearray(nw * nh * 3)
+        for y in range(h):
+            row_off = y * w * 3
+            nx = h - 1 - y
+            for x in range(w):
+                si = row_off + x * 3
+                di = (x * nw + nx) * 3
+                out[di] = rgb[si]
+                out[di + 1] = rgb[si + 1]
+                out[di + 2] = rgb[si + 2]
+        return nw, nh, out
+    if d == 270:
+        nw, nh = h, w
+        out = bytearray(nw * nh * 3)
+        for y in range(h):
+            row_off = y * w * 3
+            for x in range(w):
+                si = row_off + x * 3
+                ny = w - 1 - x
+                di = (ny * nw + y) * 3
+                out[di] = rgb[si]
+                out[di + 1] = rgb[si + 1]
+                out[di + 2] = rgb[si + 2]
+        return nw, nh, out
+    return w, h, rgb
+
+
 def do_capture(
     mode: str,
     include_b64: bool = True,
     raw_bytes_override: bytes | None = None,
     with_som: bool = False,
+    rotate_deg: int = 0,
 ) -> dict[str, Any]:
     _ensure_gui_dir()
     meta = _load_meta()
@@ -685,6 +733,8 @@ def do_capture(
     ui_boxes: list[dict[str, Any]] = []
     if dec is not None:
         w, h, rgb = dec
+        if int(rotate_deg or 0) % 360 in (90, 180, 270):
+            w, h, rgb = _rotate_rgb(w, h, rgb, int(rotate_deg))
         # v6: crisp coordinate ruler only by default (zero label-less neon boxes occluding text).
         _draw_ruler_rgb(rgb, w, h, step=100)
         if with_som:
@@ -1035,27 +1085,81 @@ def _dispatch_x11_op(op: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "op": kind}
 
 
+def do_sweep(
+    mode: str,
+    *,
+    steps: int = 4,
+    step_op: dict[str, Any] | None = None,
+    rotate_deg: int = 0,
+    stop_diff_threshold: float = 0.15,
+) -> dict[str, Any]:
+    """Capture multiple scrolled/paged screenshots in one call; stops early when screen stops changing."""
+    max_steps = max(1, min(6, int(steps or 4)))
+    frames: list[dict[str, Any]] = []
+    stopped_early = False
+    op = dict(step_op) if step_op else {"type": "key", "key": "pagedown"}
+
+    first = do_capture(mode, include_b64=True, rotate_deg=rotate_deg)
+    frames.append(first)
+    for _ in range(max_steps - 1):
+        disp = _dispatch_http_op(op) if mode == "http" else _dispatch_x11_op(op)
+        if isinstance(disp, dict) and disp.get("error"):
+            break
+        settled_bytes, _ = _settle_and_capture_bytes(mode)
+        cap = do_capture(mode, include_b64=True, raw_bytes_override=settled_bytes, rotate_deg=rotate_deg)
+        frames.append(cap)
+        if float(cap.get("diff_pct") or 0.0) < stop_diff_threshold:
+            stopped_early = True
+            break
+
+    return {
+        "ok": True,
+        "mode": mode,
+        "total_frames": len(frames),
+        "stopped_early": stopped_early,
+        "rotate_deg": int(rotate_deg or 0) % 360,
+        "frames": frames,
+    }
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Unified GUI driver (pure stdlib)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     for cap_cmd in ("capture", "observe"):
         cap = sub.add_parser(cap_cmd)
         cap.add_argument("--no-b64", action="store_true")
+        cap.add_argument("--rotate-deg", type=int, default=0)
     crp = sub.add_parser("crop")
     crp.add_argument("--box", required=True)
     crp.add_argument("--mark-x", type=int, default=-1)
     crp.add_argument("--mark-y", type=int, default=-1)
     act = sub.add_parser("act")
     act.add_argument("--ops-json", required=True)
+    swp = sub.add_parser("sweep")
+    swp.add_argument("--steps", type=int, default=4)
+    swp.add_argument("--key", default="pagedown")
+    swp.add_argument("--scroll-dy", type=int, default=0)
+    swp.add_argument("--x", type=int, default=-1)
+    swp.add_argument("--y", type=int, default=-1)
+    swp.add_argument("--rotate-deg", type=int, default=0)
     args = ap.parse_args()
 
     mode = _detect_mode()
     try:
         if args.cmd in ("capture", "observe"):
-            print(json.dumps(do_capture(mode, include_b64=not args.no_b64)))
+            print(json.dumps(do_capture(mode, include_b64=not args.no_b64, rotate_deg=args.rotate_deg)))
         elif args.cmd == "crop":
             mark_xy = (args.mark_x, args.mark_y) if args.mark_x >= 0 and args.mark_y >= 0 else None
             print(json.dumps(do_crop(args.box, mark_xy=mark_xy)))
+        elif args.cmd == "sweep":
+            if int(args.scroll_dy or 0) != 0:
+                step_op: dict[str, Any] = {"type": "scroll", "dy": int(args.scroll_dy)}
+                if int(args.x) >= 0 and int(args.y) >= 0:
+                    step_op["x"] = int(args.x)
+                    step_op["y"] = int(args.y)
+            else:
+                step_op = {"type": "key", "key": str(args.key or "pagedown")}
+            print(json.dumps(do_sweep(mode, steps=args.steps, step_op=step_op, rotate_deg=args.rotate_deg)))
         elif args.cmd == "act":
             ops = json.loads(args.ops_json)
             if isinstance(ops, dict):

@@ -296,6 +296,7 @@ async def run_bounded_repair(
     input_write_re: Any | None = None,
     allow_empty_output: bool = False,
     capabilities: dict[str, Any] | None = None,
+    correction_trace: list[dict[str, Any]] | None = None,
 ) -> tuple[bool, AuditReport, str]:
     """Single bounded Stage 4 repair using `v-pro` (`medium`) strictly in `safe_output_only` mode."""
     if governor.remaining_sec() < 45.0:
@@ -326,6 +327,8 @@ async def run_bounded_repair(
         "extracted_files": extracted_files,
         "staged_files": staged_files,
     }
+    if correction_trace:
+        user_payload["correction_trace"] = list(correction_trace)[-5:]
     messages = [
         {"role": "system", "content": repair_system},
         {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False, indent=2)},

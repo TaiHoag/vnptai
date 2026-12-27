@@ -283,6 +283,29 @@ def build_base_tools(is_gui: bool = False) -> list[dict[str, Any]]:
                 {
                     "type": "function",
                     "function": {
+                        "name": "gui_capture_sweep",
+                        "description": (
+                            "Capture up to 4-6 sequential scrolled/paged screenshots in ONE tool call (stops early when "
+                            "diff_pct < 0.15%). Ideal for reading multi-page browser PDFs or scrolling entire tables in "
+                            "one turn instead of 10+ single scroll turns. Supports lossless local `rotate_deg` (90/180/270) "
+                            "if a PDF page renders sideways/upside-down."
+                        ),
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "steps": {"type": "integer", "description": "Max frames to capture (1-6, default 4)."},
+                                "key": {"type": "string", "description": "Key per step (default 'pagedown'; ignored if scroll_dy != 0)."},
+                                "scroll_dy": {"type": "integer", "description": "Scroll wheel delta per step (dy>0 DOWN, dy<0 UP; 0 uses key)."},
+                                "x": {"type": "integer", "description": "Optional scroll cursor x."},
+                                "y": {"type": "integer", "description": "Optional scroll cursor y."},
+                                "rotate_deg": {"type": "integer", "description": "Clockwise lossless rotation: 0, 90, 180, or 270."},
+                            },
+                        },
+                    },
+                },
+                {
+                    "type": "function",
+                    "function": {
                         "name": "gui_crop_zoom",
                         "description": "Crop the latest GUI frame at 1:1 resolution with absolute coordinate rulers (`box='x1,y1,x2,y2'`) and inspect with vision.",
                         "parameters": {
