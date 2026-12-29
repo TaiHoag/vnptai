@@ -87,6 +87,10 @@ def build_base_tools(is_gui: bool = False) -> list[dict[str, Any]]:
                     "properties": {
                         "path": {"type": "string"},
                         "content": {"type": "string"},
+                        "then_run": {
+                            "type": "string",
+                            "description": "Optional shell command to run right after a successful edit, e.g. `python3 /tmp/work/solver.py`. Saves a turn.",
+                        },
                     },
                     "required": ["path", "content"],
                 },
@@ -103,6 +107,11 @@ def build_base_tools(is_gui: bool = False) -> list[dict[str, Any]]:
                         "path": {"type": "string"},
                         "old_str": {"type": "string"},
                         "new_str": {"type": "string"},
+                        "replace_all": {"type": "boolean", "description": "Replace every occurrence (default false: first only)."},
+                        "then_run": {
+                            "type": "string",
+                            "description": "Optional shell command to run right after a successful edit, e.g. `python3 /tmp/work/solver.py`. Saves a turn.",
+                        },
                     },
                     "required": ["path", "old_str", "new_str"],
                 },
@@ -134,9 +143,9 @@ def build_base_tools(is_gui: bool = False) -> list[dict[str, Any]]:
             "function": {
                 "name": "batch_inspect_documents",
                 "description": (
-                    "Parallel OCR/visual extraction across multiple scanned PDFs or images via `v-flash` "
-                    "with automatic `v-pro` (`medium`) high-DPI verification for handwriting, red stamps, "
-                    "signatures, strikethroughs, checkmarks (✓/✗), or arithmetic. Writes `/tmp/work/ocr_index.json`."
+                    "Transcribe many scanned PDFs or images in one call (all pages, up to 48). Returns verbatim text with "
+                    "✓/✗, stamps and struck-out lines marked, re-checks unclear pages at higher resolution, and saves every "
+                    "page read so far to `/tmp/work/extracted/ocr_all.txt`. Pages already read are not read again."
                 ),
                 "parameters": {
                     "type": "object",
@@ -211,6 +220,13 @@ def build_base_tools(is_gui: bool = False) -> list[dict[str, Any]]:
                             ),
                             "items": {"type": "object"},
                         },
+                        "mutations_file": {
+                            "type": "string",
+                            "description": (
+                                "Preferred over typing `external_mutations`: path of a JSON list with the same entries, written by the "
+                                "solver (e.g. `/tmp/work/mutations.json`), so that no value is retyped. Pass `external_mutations: []` with it."
+                            ),
+                        },
                         "commit_script": {
                             "type": "string",
                             "description": (
@@ -225,7 +241,7 @@ def build_base_tools(is_gui: bool = False) -> list[dict[str, Any]]:
                         },
                         "processed_item_ids": {
                             "type": "array",
-                            "description": "For GUI tasks: list of in-scope item_ids committed via `gui_commit`.",
+                            "description": "For GUI tasks: list of in-scope item_ids committed via `gui_act_commit`.",
                             "items": {"type": "string"},
                         },
                         "readback_urls": {
@@ -336,11 +352,26 @@ def build_base_tools(is_gui: bool = False) -> list[dict[str, Any]]:
                         "parameters": {
                             "type": "object",
                             "properties": {
+                                "screen_notes": {
+                                    "type": "string",
+                                    "description": (
+                                        "Everything on the CURRENT screenshot that you will need later: record id, date, amount, status, "
+                                        "attachments, stamps, rules. The screenshot is removed after this action; only these notes stay."
+                                    ),
+                                },
+                                "clicks_on": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "description": (
+                                        "What each click in `ops` lands on, with its visible text, e.g. ['row PC-101', 'dropdown Mã lý do']; "
+                                        "[] if there is no click. A button that saves a decision is refused here, also just to see what it does."
+                                    ),
+                                },
                                 "ops": {"type": "array", "items": {"type": "object"}},
                                 "intent_text": {"type": "string"},
                                 "target_description": {"type": "string"},
                             },
-                            "required": ["ops"],
+                            "required": ["screen_notes", "clicks_on", "ops"],
                         },
                     },
                 },
@@ -351,11 +382,19 @@ def build_base_tools(is_gui: bool = False) -> list[dict[str, Any]]:
                         "description": (
                             "Execute an IRREVERSIBLE GUI action (Approve, Reject, Save Answer, Submit, Send, Delete) "
                             "at exact `(x, y)` (or `target_description`). Draws a crosshair crop for pre-click target "
-                            "verification and checks post-click visual diff before marking `item_id` committed."
+                            "verification, completes a plain confirmation dialog by itself, and reports `click_result`. The item counts "
+                            "as committed only when `ok` is true; otherwise follow `next_step`."
                         ),
                         "parameters": {
                             "type": "object",
                             "properties": {
+                                "screen_notes": {
+                                    "type": "string",
+                                    "description": (
+                                        "Everything on the CURRENT screenshot that you will need later: record id, date, amount, status, "
+                                        "attachments, stamps, rules. The screenshot is removed after this action; only these notes stay."
+                                    ),
+                                },
                                 "item_id": {"type": "string"},
                                 "target_description": {"type": "string"},
                                 "x": {"type": "integer", "description": "Exact target pixel x from coordinate ruler."},
@@ -365,6 +404,7 @@ def build_base_tools(is_gui: bool = False) -> list[dict[str, Any]]:
                                 "reason_code": {"type": "string"},
                                 "crop_box": {"type": "string"},
                                 "extra_ops_after_click": {"type": "array", "items": {"type": "object"}},
+                                "recommit": {"type": "boolean", "description": "Set true only to save an already committed form again with corrected values."},
                             },
                             "required": [
                                 "item_id",

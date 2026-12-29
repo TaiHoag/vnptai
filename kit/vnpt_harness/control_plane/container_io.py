@@ -117,6 +117,30 @@ async def download_text_or_bytes(
     return raw if as_bytes else raw.decode("utf-8", errors="replace")
 
 
+_HOST_GRACE_SEC = 15.0
+
+
+async def _exec_watched(env: BaseEnvironment, command: str, timeout_sec: int) -> ExecResult:
+    """Stop waiting when Docker itself hangs past the command's own timeout; report an outage if the container is gone."""
+    task = asyncio.ensure_future(env.exec(command, timeout_sec=timeout_sec))
+    try:
+        done, _ = await asyncio.wait({task}, timeout=timeout_sec + _HOST_GRACE_SEC)
+    finally:
+        if not task.done():
+            task.cancel()
+    if done:
+        return task.result()  # also raises the command's own timeout
+
+    from .dispatcher import ServiceUnavailableError  # imported here because dispatcher -> memory -> this module
+
+    try:
+        await asyncio.wait_for(env.exec("true", timeout_sec=5), timeout=8.0)
+    except Exception as exc:
+        # No "timeout" in the text: exec_safe treats such RuntimeErrors as an ordinary slow command.
+        raise ServiceUnavailableError("container does not answer") from exc
+    raise TimeoutError("Docker did not return; the container is still alive")
+
+
 async def exec_safe(
     env: BaseEnvironment,
     command: str,
@@ -129,8 +153,8 @@ async def exec_safe(
         if len(command.encode("utf-8", errors="replace")) > MAX_ARGV_BYTES:
             script_path = "/tmp/work/_cmd.sh"
             await upload_text(env, script_path, command, executable=True)
-            return await env.exec(f"bash {script_path}", timeout_sec=eff_timeout)
-        return await env.exec(command, timeout_sec=eff_timeout)
+            return await _exec_watched(env, f"bash {script_path}", eff_timeout)
+        return await _exec_watched(env, command, eff_timeout)
     except (TimeoutError, asyncio.TimeoutError) as exc:
         return ExecResult(
             stdout="",

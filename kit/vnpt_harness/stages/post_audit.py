@@ -70,7 +70,7 @@ async def run_post_audit(
         flags.append("--require-cached-values")
     cmd = f"python3 /tmp/work/audit.py {' '.join(flags)}".strip()
     try:
-        res = await env.exec(cmd, timeout_sec=60)
+        res = await exec_safe(env, cmd, timeout_sec=60)
     except Exception as exc:
         return AuditReport(
             passed=False,
@@ -121,7 +121,7 @@ def _normalize_allowed_paths(allowed_paths: list[str] | None) -> set[str] | None
         s = s.lstrip("/")
         if s:
             norm_set.add(s)
-            norm_set.add(posixpath.basename(s))
+            norm_set.add(posixpath.basename(s) or s)
     return norm_set or None
 
 
@@ -133,7 +133,7 @@ async def _list_work_subdir_files(env: BaseEnvironment, subdir: str, limit: int 
         "print(json.dumps(fs, ensure_ascii=False))"
     )
     try:
-        res = await env.exec(f"python3 -c {shlex.quote(py_list)}", timeout_sec=10)
+        res = await exec_safe(env, f"python3 -c {shlex.quote(py_list)}", timeout_sec=10)
         raw = (res.stdout or "").strip()
         if res.return_code == 0 and raw.startswith("["):
             loaded = json.loads(raw)
@@ -152,16 +152,18 @@ async def promote_staged_outputs_if_needed(
     rejected_hashes: dict[str, str] | None = None,
     block_sentinel_garbage: bool = True,
 ) -> list[dict[str, Any]]:
-    """Promote Gate-approved staged deliverables ONLY when `/app/output/` is still empty."""
+    """Copy staged deliverables that `/app/output/` does not have yet. Existing files are never overwritten."""
     if not allow_auto_promote:
         return []
     try:
-        chk = await env.exec(
-            "python3 -c \"import pathlib; p=pathlib.Path('/app/output'); print('EMPTY' if not p.is_dir() or not any(p.rglob('*')) else 'NONEMPTY')\"",
+        chk = await exec_safe(
+            env, "python3 -c \"import json, pathlib; p=pathlib.Path('/app/output'); "
+            "f=[q.relative_to(p).as_posix() for q in p.rglob('*') if q.is_file()] if p.is_dir() else []; "
+            "print(json.dumps(f) if f else 'EMPTY')\"",
             timeout_sec=10,
         )
-        if "EMPTY" not in (chk.stdout or ""):
-            return []
+        listing = (chk.stdout or "").strip()
+        already_there = set() if listing == "EMPTY" else {str(f) for f in json.loads(listing)}
     except Exception:
         return []
 
@@ -170,7 +172,7 @@ async def promote_staged_outputs_if_needed(
 
     staged_info: dict[str, Any] = {}
     try:
-        insp = await env.exec("python3 /tmp/work/extract.py staged-inspect --dir /tmp/work/staged_output", timeout_sec=20)
+        insp = await exec_safe(env, "python3 /tmp/work/extract.py staged-inspect --dir /tmp/work/staged_output", timeout_sec=20)
         staged_info = extract_last_json_object(insp.stdout or "") or {}
     except Exception:
         staged_info = {}
@@ -200,12 +202,16 @@ async def promote_staged_outputs_if_needed(
             ext = str(finfo.get("ext") or posixpath.splitext(base)[1]).lower()
             sha = str(finfo.get("sha256") or "").strip()
 
+            if rel in already_there:
+                continue
+
             if rejected and sha:
                 if rejected.get(rel) == sha or rejected.get(base) == sha:
                     continue
 
             if explicit_allowed is not None:
-                if rel not in explicit_allowed and base not in explicit_allowed:
+                in_named_folder = any(a.endswith("/") and rel.startswith(a) for a in explicit_allowed)
+                if rel not in explicit_allowed and base not in explicit_allowed and not in_named_folder:
                     continue
             else:
                 if _SCRATCH_BASENAME_RE.search(base):
@@ -221,7 +227,7 @@ async def promote_staged_outputs_if_needed(
             return []
         effective_allowed = eligible_rels
     else:
-        if rejected:
+        if rejected or already_there:
             return []
         if explicit_allowed is not None:
             effective_allowed = sorted(explicit_allowed)
@@ -231,7 +237,7 @@ async def promote_staged_outputs_if_needed(
         await upload_text(env, "/tmp/work/_allowed_promote.json", json.dumps(effective_allowed, ensure_ascii=False))
         cmd += " --allowed-json @/tmp/work/_allowed_promote.json"
     try:
-        res = await env.exec(cmd, timeout_sec=25)
+        res = await exec_safe(env, cmd, timeout_sec=25)
         data = _parse_last_json_obj(res.stdout or "")
         return list(data.get("promoted") or [])
     except Exception:
@@ -254,8 +260,8 @@ async def verify_post_commit_readback(
         if clean_urls:
             urls_json = shlex.quote(json.dumps(clean_urls))
             try:
-                res = await env.exec(
-                    f"python3 /tmp/work/extract.py fetch-pages --urls-json {urls_json}",
+                res = await exec_safe(
+                    env, f"python3 /tmp/work/extract.py fetch-pages --urls-json {urls_json}",
                     timeout_sec=25,
                 )
                 if res.return_code == 0 and res.stdout:

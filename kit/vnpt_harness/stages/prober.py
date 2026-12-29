@@ -11,7 +11,7 @@ from typing import Any
 from harbor.environments.base import BaseEnvironment
 
 from ..container_pkg import load_bundle
-from ..control_plane.container_io import upload_text
+from ..control_plane.container_io import exec_safe, upload_text
 from ._json_utils import extract_last_json_object
 
 _NO_OUTPUT_REQUIRED_PATTERNS = (
@@ -49,6 +49,7 @@ class EnvManifest:
     spa_api_catalog: dict[str, Any] = field(default_factory=dict)
     nav_pages: list[dict[str, Any]] = field(default_factory=list)
     mail_inbox: dict[str, Any] = field(default_factory=dict)
+    site_digest: dict[str, Any] = field(default_factory=dict)
     capabilities: dict[str, Any] = field(default_factory=dict)
     probe_error: str | None = None
     probe_elapsed_sec: float = 0.0
@@ -92,12 +93,12 @@ async def run_prober(
     env: BaseEnvironment,
     instruction: str,
     *,
-    timeout_sec: int = 45,
+    timeout_sec: int = 55,
 ) -> EnvManifest:
     """Upload container_pkg bundle (1 upload + 1 exec) and run Stage 1/2 prober loudly."""
     bootstrap = _build_bootstrap_script(instruction)
     try:
-        await env.exec("mkdir -p /tmp/work", timeout_sec=10)
+        await exec_safe(env, "mkdir -p /tmp/work", timeout_sec=10)
     except Exception:
         pass
     await upload_text(env, "/tmp/work/_bootstrap.py", bootstrap)
@@ -105,8 +106,8 @@ async def run_prober(
     probe_error: str | None = None
     raw: dict[str, Any] = {}
     try:
-        res = await env.exec(
-            "python3 /tmp/work/_bootstrap.py && python3 /tmp/work/probe.py",
+        res = await exec_safe(
+            env, "python3 /tmp/work/_bootstrap.py && python3 /tmp/work/probe.py",
             timeout_sec=timeout_sec,
         )
     except Exception as exc:
@@ -154,6 +155,7 @@ async def run_prober(
         spa_api_catalog=dict(raw.get("spa_api_catalog", {}) or {}),
         nav_pages=list(raw.get("nav_pages", []) or []),
         mail_inbox=dict(raw.get("mail_inbox", {}) or {}),
+        site_digest=dict(raw.get("site_digest", {}) or {}),
         capabilities=dict(raw.get("capabilities", {})),
         probe_error=probe_error,
         probe_elapsed_sec=float(raw.get("probe_elapsed_sec", 0.0) or 0.0),

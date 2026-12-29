@@ -209,6 +209,14 @@ def extract_expected_output_paths(instruction: str) -> list[str]:
     return found
 
 
+_EXPECTED_OUTPUT_DIR_RE = re.compile(r"/app/output/((?:[A-Za-z0-9._\-]+/)+)(?![A-Za-z0-9._\-])")
+
+
+def extract_expected_output_dirs(instruction: str) -> list[str]:
+    """Folders under `/app/output/` that the instruction asks to fill, each ending in '/'."""
+    return list(dict.fromkeys(f"/app/output/{m}" for m in _EXPECTED_OUTPUT_DIR_RE.findall(instruction or "") if ".." not in m))
+
+
 def _eval_path_expr(node: ast.AST, env: dict[str, str]) -> str | None:
     """Best-effort static path resolution for Python AST nodes."""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -666,6 +674,31 @@ def check_solver_readonly(
     if net_hit:
         return f"BLOCKED: Solver code must be read-only ({net_hit}). Output planned mutations as declarative JSON instead."
     return None
+
+
+_OFFSCREEN_RE = re.compile(
+    r"(\b(?:curl|wget|xdotool|xprop|xwininfo|wmctrl|xclip|xsel|scrot|websocat)\b"
+    r"|\bimport\s+-window\b"
+    r"|\bextract\.py\s+(?:fetch-|html-fetch)"
+    r"|\bgui_driver(?:\.py)?\b"
+    r"|\.gui_token\b"
+    r"|\burllib\.request\b|\bfrom\s+urllib\s+import\s+request\b|\burlopen\s*\("
+    r"|\bhttp\.client\b|\bimport\s+(?:requests|httpx|aiohttp|socket|pyautogui|Xlib)\b"
+    r"|\bfrom\s+(?:requests|httpx|aiohttp|socket|pyautogui|Xlib)\b"
+    r"|/dev/tcp/|\bnc\s+-)",
+)
+
+
+def check_offscreen_access(text: str) -> str | None:
+    """GUI tasks may only be worked through the screen (organiser rule); refuse every side channel."""
+    m = _OFFSCREEN_RE.search(text or "")
+    if m is None:
+        return None
+    return (
+        f"BLOCKED (GUI TASK, SCREEN ONLY): `{m.group(0).strip()}` reaches the application outside the screen, which the "
+        "competition rules forbid. Read with `gui_capture_sweep` / `gui_crop_zoom`, and act with `gui_act_reversible` / "
+        "`gui_act_commit`. The shell is only for local files and arithmetic."
+    )
 
 
 def check_shell_command(

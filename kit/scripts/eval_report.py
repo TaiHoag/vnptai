@@ -47,6 +47,9 @@ _ZERO_BYTE_MSG_RE = re.compile(r"(\b0\s+bytes\b|\b0-byte\b|empty\s+file\s+writte
 _HTTP_MUT_RE = re.compile(r"(curl[^\n]*(?:-X\s*(?:POST|PUT|DELETE|PATCH)|--data|-d\s|-F\s)|/mail/send|requests\.(?:post|put|delete|patch)|gui_act_commit)", re.IGNORECASE)
 
 
+_READ_ONLY_RE = re.compile(r"(?:không tạo, sửa, hủy hay xóa|không chỉnh sửa dữ liệu|chỉ tra cứu|chỉ đọc|read[- ]only)", re.IGNORECASE)
+
+
 def _read_json_safe(path: Path) -> tuple[dict[str, Any] | None, str | None]:
     if not path.is_file():
         return None, f"missing:{path.name}"
@@ -431,7 +434,10 @@ def analyze_trial(trial_dir: Path) -> dict[str, Any]:
             secret_found = True
         if stage == "post_audit" and _NO_OUTPUT_RE.search(combined_text):
             missing_output_step_ids.append(sid)
-        if op.get("guard_blocked") or _GUARD_BLOCK_RE.search(obs_text):
+        gb = op.get("guard_blocked")
+        if isinstance(gb, dict):  # {call_id: bool}; a dict of False values is truthy
+            gb = any(gb.values())
+        if gb if gb is not None else _GUARD_BLOCK_RE.search(obs_text):
             n_guard_blocks += 1
             guard_step_ids.append(sid)
         if _PARSE_ERR_RE.search(obs_text):
@@ -532,6 +538,40 @@ def analyze_trial(trial_dir: Path) -> dict[str, Any]:
     if int(fm_extra.get("overflow_count") or 0) > 0 and not overflow_step_ids:
         overflow_step_ids.append(n_steps)
 
+    # What really happened: database changes collected by the kit, not the harness's own claim.
+    db_changes: int | None = None
+    diff_files = sorted((trial_dir / "artifacts" / "out").glob("db_diff.jsonl"))
+    if diff_files:
+        try:
+            db_changes = int(json.loads(diff_files[0].read_text(encoding="utf-8").strip().splitlines()[-1]).get("n") or 0)
+        except (OSError, ValueError, IndexError, AttributeError):
+            db_changes = None
+    first_solver_sec: float | None = None
+    first_submit_sec: float | None = None
+    t0 = _parse_iso((steps[0] if steps else {}).get("timestamp"))
+    for st in steps:
+        for tc in st.get("tool_calls") or []:
+            ts = _parse_iso(st.get("timestamp"))
+            if not t0 or not ts or not isinstance(tc, dict):
+                continue
+            at = round((ts - t0).total_seconds(), 0)
+            if tc.get("function_name") == "submit_action_plan" and first_submit_sec is None:
+                first_submit_sec = at
+            if first_solver_sec is None and "solver" in json.dumps(tc.get("arguments") or {}):
+                first_solver_sec = at
+    completion = str(fm_extra.get("completion") or "")
+    no_change_expected = completion == "no_change_declared" or bool(_READ_ONLY_RE.search(str((steps[0] if steps else {}).get("message") or "")))
+    # Public tasks have no grader, so an error raised by the verifier says nothing about the work.
+    agent_failed = status == "incomplete" or (
+        status == "exception" and not re.search(r"Verifier|Reward|^Error$", str(exception_type))
+    )
+    if agent_failed or post_audit_passed is not True:
+        confirmed = False
+    elif db_changes is not None:
+        confirmed = db_changes > 0 or no_change_expected
+    else:
+        confirmed = True
+
     # Missing output check (cleared when post_audit passed)
     missing_output = False if post_audit_passed is True else (
         bool(missing_output_step_ids)
@@ -551,6 +591,8 @@ def analyze_trial(trial_dir: Path) -> dict[str, Any]:
         anomalies.append("context_overflow")
     if gate_approved and reward is not None and reward < 1.0:
         anomalies.append("gate_false_approve")
+    if post_audit_passed is True and db_changes == 0 and not no_change_expected:
+        anomalies.append("claimed_done_no_change")
     if duplicate_mutation_risk:
         anomalies.append("duplicate_mutation_risk")
     if trunc_step_ids:
@@ -727,6 +769,17 @@ def analyze_trial(trial_dir: Path) -> dict[str, Any]:
         "f": f_score,
         "g": g_score,
         "pass": passed,
+        "confirmed": confirmed,
+        "db_changes": db_changes,
+        "first_solver_sec": first_solver_sec,
+        "first_submit_sec": first_submit_sec,
+        "completion": completion,
+        "termination": str(fm_extra.get("termination_reason") or ""),
+        "rate_limit_errors": int(fm_extra.get("rate_limit_errors") or 0),
+        "rate_wait_sec": round(
+            (float(fm_extra.get("total_retry_sleep_ms") or 0) + float(fm_extra.get("total_pacing_wait_ms") or 0)) / 1000.0, 1
+        ),
+        "code_sha": str((fm_extra.get("rollout_config") or {}).get("code_sha") or ""),
         "exec_sec": exec_sec,
         "n_input_tokens": n_input_tokens,
         "n_output_tokens": n_output_tokens,
@@ -851,6 +904,11 @@ def analyze_job(job_dir: Path) -> dict[str, Any]:
         "n_trials": n_total,
         "n_scored": len(scored),
         "n_pass": n_pass,
+        "n_confirmed": sum(1 for t in trials if t["confirmed"]),
+        "n_exceptions": sum(1 for t in trials if t["status"] != "completed"),
+        "avg_rate_wait_sec": round(sum(t["rate_wait_sec"] for t in trials) / n_total, 1) if n_total else 0.0,
+        "rate_limit_errors": sum(t["rate_limit_errors"] for t in trials),
+        "code_shas": sorted({t["code_sha"] for t in trials if t["code_sha"]}),
         "pass_rate": pass_rate,
         "mean_reward": mean_reward,
         "avg_exec_sec": avg_exec,
@@ -941,6 +999,9 @@ def format_job_text(report: dict[str, Any]) -> str:
         f"=== EVAL REPORT: {report['job_name']} ===",
         f"Version: {','.join(report['agent_versions']) or 'unknown'} | Started: {report['started_at'] or 'n/a'}",
         f"Outcome: {report['n_pass']}/{report['n_scored']} pass ({report['pass_rate']*100:.1f}%) | Mean reward: {report['mean_reward']:.4f}",
+        f"Done:    {report['n_confirmed']}/{report['n_trials']} confirmed by files and database | exceptions {report['n_exceptions']}"
+        f" | code {','.join(report['code_shas']) or 'n/a'}",
+        f"Limits:  {report['rate_limit_errors']} rate-limit errors | avg wait {report['avg_rate_wait_sec']:.1f}s per task",
         f"Runtime: avg {report['avg_exec_sec']:.1f}s | Tokens: total {report['total_tokens']:,} (avg {report['avg_tokens']:,}/trial, cache_hit={report['cache_hit_ratio']*100:.2f}%)",
         f"Schema:  ATIF-v1.8 {report['atif_valid_count']}/{report['n_trials']} | Token parity {report['token_parity_ok_count']}/{report['token_parity_checked_count']}",
         f"Quota:   100-task proj = {proj['projected_100_tokens']:,} ({proj['pct_of_150m']:.1f}% of 150M, ~{proj['max_full_batches_in_150m']} batches)",
@@ -973,6 +1034,15 @@ def format_job_text(report: dict[str, Any]) -> str:
             flags.append(f"L={''.join(t['attribution']['primary_layers'])}")
         lines.append(
             f"{t['task_name']:<34} {t['bucket']:<8} {rew_s:>6} {pfg_s:<11} {sec_s:>6} {t['total_tokens']:>9,} {t['logs_dir_bytes']/1024:>7.1f} {atif_s:<5} {par_s:<4} {','.join(flags)}"
+        )
+    lines += ["", f"{'Task':<34} {'Confirmed':<10} {'DB rows':>7} {'Solver@':>8} {'Submit@':>8} {'RateWait':>9}  Ended / outcome", "-" * 120]
+    for t in report["trials"]:
+        lines.append(
+            f"{t['task_name']:<34} {'yes' if t['confirmed'] else 'NO':<10} "
+            f"{'-' if t['db_changes'] is None else t['db_changes']:>7} "
+            f"{'-' if t['first_solver_sec'] is None else int(t['first_solver_sec']):>8} "
+            f"{'-' if t['first_submit_sec'] is None else int(t['first_submit_sec']):>8} "
+            f"{t['rate_wait_sec']:>8.0f}s  {t['termination'] or t['status']} / {t['completion'] or '-'}"
         )
     return "\n".join(lines)
 
@@ -1029,7 +1099,8 @@ def append_ledger_row(ledger_path: Path, report: dict[str, Any]) -> None:
         f"| {proj['projected_100_tokens']/1_000_000:.2f}M ({proj['pct_of_150m']:.1f}%) "
         f"| {report['atif_valid_count']}/{report['n_trials']} "
         f"| {report['token_parity_ok_count']}/{report['token_parity_checked_count']} "
-        f"| {flags_str} | {layers_str} |\n"
+        f"| confirmed {report['n_confirmed']}/{report['n_trials']}, 429s {report['rate_limit_errors']}, "
+        f"wait {report['avg_rate_wait_sec']:.0f}s, code {','.join(report['code_shas']) or 'n/a'}; {flags_str} | {layers_str} |\n"
     )
     with ledger_path.open("a", encoding="utf-8") as fh:
         fh.write(row)
@@ -1041,6 +1112,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--baseline", help="Baseline job directory for regression diff")
     parser.add_argument("--candidate", help="Candidate job directory for regression diff")
     parser.add_argument("--append-ledger", help="Append markdown summary row to ledger file (e.g. ../EVAL_LEDGER.md)")
+    parser.add_argument("--min-pass", type=int, help="Exit 3 unless at least this many graded tasks score 1.0")
+    parser.add_argument("--min-confirmed", type=int, help="Exit 3 unless at least this many tasks are confirmed complete")
     parser.add_argument("--json", action="store_true", help="Emit structured JSON output")
     args = parser.parse_args(argv)
 
@@ -1068,6 +1141,12 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
         print(format_job_text(report))
+    if args.min_pass is not None and report["n_pass"] < args.min_pass:
+        print(f"\nGATE NOT MET: {report['n_pass']} passed, {args.min_pass} required.")
+        return 3
+    if args.min_confirmed is not None and report["n_confirmed"] < args.min_confirmed:
+        print(f"\nGATE NOT MET: {report['n_confirmed']} confirmed, {args.min_confirmed} required.")
+        return 3
     return 0
 
 

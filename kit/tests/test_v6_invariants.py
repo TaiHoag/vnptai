@@ -378,6 +378,7 @@ class TestV6Invariants(unittest.IsolatedAsyncioTestCase):
                 return AuditReport(passed=True, input_intact_ok=True)
 
             with (
+                patch.dict(os.environ, {"VNPT_RATE_PROFILE": "private"}),
                 patch("vnpt_harness.agent.ModelDispatcher", _LateTimeoutDisp),
                 patch("vnpt_harness.agent.run_prober", AsyncMock(return_value=EnvManifest(topology="GUI_HTTP", requires_output_files=False))),
                 patch("vnpt_harness.agent.promote_staged_outputs_if_needed", AsyncMock(return_value=[])),
@@ -387,7 +388,7 @@ class TestV6Invariants(unittest.IsolatedAsyncioTestCase):
                 # Must NOT raise APIConnectionError; must cleanly reach Stage 4 post-audit!
                 await agent.run("GUI task", SimpleNamespace(exec=AsyncMock(return_value=SimpleNamespace(return_code=0, stdout="", stderr="")), upload_file=AsyncMock()), ctx)
             self.assertEqual(post_audit_called, [True])
-            self.assertEqual(ctx.metadata["vnpt_telemetry"]["termination_reason"], "late_trial_timeout_finalize")
+            self.assertEqual(ctx.metadata["vnpt_telemetry"]["termination_reason"], "gateway_deadline_finalize")
 
     async def test_vision_batch_blocks_late_trial_sweeps_below_160s(self) -> None:
         from vnpt_harness.stages.vision_batch import run_batch_inspect_documents
@@ -408,27 +409,13 @@ class TestV6Invariants(unittest.IsolatedAsyncioTestCase):
         self.assertIn("BATCH_OCR_TIME_CAP", out["error"])
         disp.complete.assert_not_called()
 
-    def test_v66_aimd_pacer_backoff_and_recovery(self) -> None:
-        from vnpt_harness.control_plane import dispatcher as disp_mod
-
-        with tempfile.TemporaryDirectory() as td:
-            state_p = Path(td) / "pacer.json"
-            with patch.dict(os.environ, {"VNPT_PACER_STATE_FILE": str(state_p)}):
-                g1 = disp_mod._record_cooldown_sync(1.0)
-                self.assertGreater(g1, disp_mod._PACER_DEFAULT_GAP_SEC)
-                g2 = disp_mod._record_cooldown_sync(1.0)
-                self.assertGreater(g2, g1)
-                self.assertLessEqual(g2, disp_mod._PACER_MAX_GAP_SEC)
-                for _ in range(disp_mod._PACER_CLEAN_STREAK_TARGET):
-                    g_rec = disp_mod._record_clean_call_sync()
-                self.assertLess(g_rec, g2)
-
-    async def test_v66_dispatcher_retries_429_down_to_10s_remaining(self) -> None:
+    async def test_dispatcher_retries_429_near_the_deadline(self) -> None:
         import httpx
         import openai
         from vnpt_harness.control_plane.dispatcher import ModelDispatcher
+        from vnpt_harness.control_plane.rate_limiter import PRIVATE, RateLimiter
 
-        now = [585.0]  # 15s remaining (> 10s floor!)
+        now = [560.0]  # 40s remaining
         gov = BudgetAndTimeGovernor(timeout_sec=600.0, clock=lambda: now[0])
         req = httpx.Request("POST", "http://example.invalid/v1/chat/completions")
         resp429 = httpx.Response(429, request=req, json={"error": {"message": "Rate limit exceeded"}})
@@ -455,8 +442,11 @@ class TestV6Invariants(unittest.IsolatedAsyncioTestCase):
             governor=gov,
             models_env="org/v-flash,org/v-swift,org/v-pro",
             client=client,
+            limiter=RateLimiter(PRIVATE, sleep=AsyncMock()),
         )
-        with patch("vnpt_harness.control_plane.dispatcher.asyncio.sleep", AsyncMock()):
+        with patch("vnpt_harness.control_plane.dispatcher.asyncio.sleep", AsyncMock()), patch.object(
+            disp.limiter, "block"
+        ):
             res = await disp.complete(tier="v-pro", messages=[{"role": "system", "content": "s"}, {"role": "user", "content": "u"}])
         self.assertEqual(calls, 2)
         self.assertEqual(res.content, "ok")
@@ -490,6 +480,7 @@ class TestV6Invariants(unittest.IsolatedAsyncioTestCase):
                 upload_file=AsyncMock(),
             )
             with (
+                patch.dict(os.environ, {"VNPT_RATE_PROFILE": "team"}),
                 patch("vnpt_harness.agent.ModelDispatcher", _Late429Disp),
                 patch("vnpt_harness.agent.run_prober", AsyncMock(return_value=EnvManifest(topology="BIZ_HTTP", requires_output_files=True))),
             ):
@@ -705,13 +696,13 @@ class TestV6Invariants(unittest.IsolatedAsyncioTestCase):
         disp.complete.assert_not_called()
         self.assertEqual(out["index"]["documents"][0]["tier"], "pdftotext")
 
-    async def test_v66_gui_critic_fast_path_vswift_and_escalates_on_reject(self) -> None:
+    async def test_v66_gui_critic_fast_path_and_escalates_on_reject(self) -> None:
         from vnpt_harness.control_plane.dispatcher import DispatchResult
 
-        calls: list[str] = []
+        calls: list[tuple] = []
 
         async def _complete_approve(**kw):
-            calls.append(kw["tier"])
+            calls.append((kw["tier"], kw["reasoning_effort"]))
             return DispatchResult(
                 content='{"verdict": "APPROVE", "failure_layer": "NONE", "defect": "", "fix_hint": ""}',
                 reasoning_content=None,
@@ -733,14 +724,14 @@ class TestV6Invariants(unittest.IsolatedAsyncioTestCase):
         v, cid = await gate.verify_gui_action(env=env, instruction="Duyet NP-100", state=state, gui_intent={"item_id": "NP-100"})
         self.assertEqual(v.verdict, "APPROVE")
         self.assertEqual(cid, "sw-ok")
-        self.assertEqual(calls, ["v-swift"])
+        self.assertEqual(calls, [("v-pro", None)])
 
-        # Reject from v-swift escalates to v-pro!
+        # A reject from the fast pass escalates to a reasoning pass.
         calls.clear()
 
         async def _complete_escalate(**kw):
-            calls.append(kw["tier"])
-            if kw["tier"] == "v-swift":
+            calls.append((kw["tier"], kw["reasoning_effort"]))
+            if kw["reasoning_effort"] is None:
                 txt = '{"verdict": "REJECT", "failure_layer": "GUI_GROUNDING", "defect": "off button", "fix_hint": "shift right"}'
             else:
                 txt = '{"verdict": "APPROVE", "failure_layer": "NONE", "defect": "", "fix_hint": ""}'
@@ -749,7 +740,7 @@ class TestV6Invariants(unittest.IsolatedAsyncioTestCase):
                 reasoning_content=None,
                 tool_calls=[],
                 finish_reason="stop",
-                response_id=f"{kw['tier']}-id",
+                response_id="fast-id" if kw["reasoning_effort"] is None else "reasoned-id",
                 model=kw["tier"],
                 tier=kw["tier"],
                 prompt_tokens=10,
@@ -760,30 +751,10 @@ class TestV6Invariants(unittest.IsolatedAsyncioTestCase):
         gate2 = PreCommitGate(SimpleNamespace(complete=_complete_escalate), BudgetAndTimeGovernor())
         v2, cid2 = await gate2.verify_gui_action(env=env, instruction="Duyet NP-100", state=state, gui_intent={"item_id": "NP-100"})
         self.assertEqual(v2.verdict, "APPROVE")
-        self.assertEqual(cid2, "v-pro-id")
-        self.assertEqual(calls, ["v-swift", "v-pro"])
+        self.assertEqual(cid2, "reasoned-id")
+        self.assertEqual(calls, [("v-pro", None), ("v-pro", "medium")])
 
-    def test_v66_429_clock_minute_alignment(self) -> None:
-        from vnpt_harness.control_plane.dispatcher import _compute_429_wait_sec
-
-        # 1700000035 % 60 == 55 -> secs_to_next_min == 5.0
-        w_end, s_end = _compute_429_wait_sec(1, 0.0, 200.0, now_epoch=1700000035.0)
-        self.assertAlmostEqual(s_end, 5.0, places=3)
-        self.assertGreaterEqual(w_end, 5.5)
-        self.assertLessEqual(w_end, 7.1)
-
-        # 1700000005 % 60 == 25 -> secs_to_next_min == 35.0
-        w_mid1, s_mid1 = _compute_429_wait_sec(1, 0.0, 200.0, now_epoch=1700000005.0)
-        self.assertAlmostEqual(s_mid1, 35.0, places=3)
-        self.assertGreaterEqual(w_mid1, 3.0)
-        self.assertLessEqual(w_mid1, 5.1)
-
-        w_mid2, s_mid2 = _compute_429_wait_sec(2, 0.0, 200.0, now_epoch=1700000005.0)
-        self.assertAlmostEqual(s_mid2, 35.0, places=3)
-        self.assertGreaterEqual(w_mid2, 35.5)
-        self.assertLessEqual(w_mid2, 37.3)
-
-    async def test_v66_gate_late_clock_fastpath_and_vswift_fallback(self) -> None:
+    async def test_v66_gate_late_clock_paths(self) -> None:
         from vnpt_harness.control_plane.dispatcher import DispatchResult
 
         async def _fake_exec(cmd, timeout_sec=30):
@@ -801,7 +772,7 @@ class TestV6Invariants(unittest.IsolatedAsyncioTestCase):
 
         env = SimpleNamespace(exec=_fake_exec)
 
-        # 1. File-only plan with 35s remaining -> symbolic-finalize-fastpath (0 LLM calls).
+        # 1. File-only plan with 35s remaining -> symbolic-unreviewed-out-of-time (0 LLM calls).
         disp_fast = SimpleNamespace(complete=AsyncMock())
         now_fast = [0.0]
         gov_fast = BudgetAndTimeGovernor(timeout_sec=600.0, clock=lambda: now_fast[0])
@@ -814,14 +785,14 @@ class TestV6Invariants(unittest.IsolatedAsyncioTestCase):
             action_plan={"outputs": [{"path": "/app/output/answer.json"}], "external_mutations": []},
         )
         self.assertEqual(v_fast.verdict, "APPROVE")
-        self.assertEqual(cid_fast, "symbolic-finalize-fastpath")
+        self.assertEqual(cid_fast, "symbolic-unreviewed-out-of-time")
         disp_fast.complete.assert_not_called()
 
-        # 2. Mutating plan with 40s remaining -> uses fast v-swift critic (NOT slow v-pro).
-        seen_tiers: list[str] = []
+        # 2. Mutating plan with 40s remaining -> uses the short review without reasoning.
+        seen_tiers: list[tuple] = []
 
         async def _complete_sw(**kw):
-            seen_tiers.append(kw["tier"])
+            seen_tiers.append((kw["tier"], kw["reasoning_effort"]))
             return DispatchResult(
                 content='{"verdict": "APPROVE", "failure_layer": "NONE", "defect": "", "fix_hint": ""}',
                 reasoning_content=None,
@@ -851,7 +822,7 @@ class TestV6Invariants(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(v_sw.verdict, "APPROVE")
         self.assertEqual(cid_sw, "sw-gate-ok")
-        self.assertEqual(seen_tiers, ["v-swift"])
+        self.assertEqual(seen_tiers, [("v-pro", None)])
 
 
 if __name__ == "__main__":

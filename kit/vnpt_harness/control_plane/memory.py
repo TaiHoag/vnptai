@@ -13,16 +13,19 @@ from typing import Any
 
 from harbor.environments.base import BaseEnvironment
 
-from .container_io import upload_text
+from .container_io import exec_safe, upload_text
 from .tools import measure_messages
 
-MAX_INLINE_OBS_CHARS = 4_200
-MAX_BOOKMARK_RETURN_CHARS = 6_000
-MAX_HISTORY_TOOL_CHARS = 12_000
+# Each extra turn costs 8-13 s and re-sends the whole prompt, so one larger output beats several page reads.
+MAX_INLINE_OBS_CHARS = 9_000
+MAX_BOOKMARK_RETURN_CHARS = 12_000
+MAX_HISTORY_TOOL_CHARS = 13_000
 MAX_COMPACT_DIGEST_CHARS = 3_200
+MAX_SCREEN_NOTE_CHARS = 600
+MAX_SCREEN_NOTES_CHARS = 4_000
 MAX_ZONE2_STATE_CHARS = 4_000
-BOOKMARK_HEAD_CHARS = 1_800
-BOOKMARK_TAIL_CHARS = 1_200
+BOOKMARK_HEAD_CHARS = 5_500
+BOOKMARK_TAIL_CHARS = 2_000
 AGED_OBS_THRESHOLD_CHARS = 3_200
 AGED_OBS_HEAD_CHARS = 1_200
 AGED_OBS_TAIL_CHARS = 500
@@ -346,6 +349,7 @@ class MemoryAndLivelockPlane:
     def __init__(self, *, window_turns: int = 12, is_gui: bool = False) -> None:
         self.window_turns = window_turns
         self.is_gui = is_gui
+        self.screen_notes: list[str] = []
         self.state: dict[str, Any] = {
             "confirmed_rules": [],
             "ruled_out": [],
@@ -510,6 +514,8 @@ class MemoryAndLivelockPlane:
             if isinstance(mapping, dict):
                 self.state.setdefault(key, {})
                 for k, v in mapping.items():
+                    if key == "items_status" and self.state[key].get(str(k)) == "COMMITTED":
+                        continue  # recorded by the harness after the click was checked
                     self.state[key][str(k)] = v
                     changed = True
         commits = delta.get("commits")
@@ -520,6 +526,14 @@ class MemoryAndLivelockPlane:
         if changed:
             self._state_version += 1
         return json.dumps(self.state, ensure_ascii=False, indent=2, sort_keys=True)
+
+    def add_screen_note(self, text: str) -> None:
+        """Keep what was read on screen: older screenshots leave the context, and one run opened each record three times."""
+        note = " ".join(str(text or "").split())[:MAX_SCREEN_NOTE_CHARS]
+        if note and note not in self.screen_notes:
+            self.screen_notes.append(note)
+            while sum(map(len, self.screen_notes)) > MAX_SCREEN_NOTES_CHARS:
+                self.screen_notes.pop(0)
 
     def record_commit(self, item_id: str, detail: dict[str, Any]) -> None:
         self.state["commits"].append({"item_id": item_id, **detail})
@@ -582,7 +596,7 @@ class MemoryAndLivelockPlane:
         if not meta:
             return f"ERROR: Unknown bookmark_id '{bookmark_id}'. Available: {sorted(self.state['bookmarks'])}"
         s = max(1, int(start_line))
-        e = max(s, min(s + 300, int(end_line)))
+        e = max(s, min(s + 400, int(end_line)))
         path = meta["path"]
 
         def _cap_bookmark(text: str) -> str:
@@ -602,7 +616,7 @@ class MemoryAndLivelockPlane:
             f"chunk = [f'{{i}}: {{ln}}' for i, ln in enumerate(lines[{s-1}:{e}], start={s})]; "
             f"print('\\n'.join(chunk)); print(f'--- total_lines={{len(lines)}} ---')\""
         )
-        res = await env.exec(cmd, timeout_sec=15)
+        res = await exec_safe(env, cmd, timeout_sec=15)
         raw_out = (res.stdout or "") + (f"\nSTDERR: {res.stderr}" if res.stderr else "")
         return _cap_bookmark(raw_out)
 
@@ -712,6 +726,11 @@ class MemoryAndLivelockPlane:
             state_payload = _serialize_bounded_state(target_state, MAX_ZONE2_STATE_CHARS)
             zone2_parts.append(
                 f"### CURRENT DELTA STATE (authoritative, {STATE_PATH})\n```json\n{state_payload}\n```"
+            )
+        if self.screen_notes:
+            zone2_parts.append(
+                "### SCREEN NOTES (what you already read, oldest first; do not open these records again just to re-read them)\n- "
+                + "\n- ".join(self.screen_notes)
             )
         if self._compacted_digest:
             zone2_parts.append(f"### COMPACTED EARLIER TURNS\n{self._compacted_digest}")

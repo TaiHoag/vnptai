@@ -9,13 +9,16 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import html
 import json
+import re
 import shutil
 import subprocess
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +41,67 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
         return None
+
+
+class _FormParser(HTMLParser):
+    """Collect every form with its action, method, hidden values and whether a person still has to fill something in."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.forms: list[dict[str, Any]] = []
+        self._open = False
+
+    def handle_starttag(self, tag: str, attrs: Any) -> None:
+        a = {k: v or "" for k, v in attrs}
+        if tag == "form":
+            self.forms.append({"action": a.get("action", ""), "method": a.get("method", "get").lower(), "hidden": {}, "open_fields": 0})
+            self._open = True
+        elif self._open and tag == "input" and a.get("type", "text").lower() == "hidden":
+            if a.get("name"):
+                self.forms[-1]["hidden"][a["name"]] = a.get("value", "")
+        elif self._open and (tag in ("select", "textarea") or (tag == "input" and a.get("type", "text").lower() not in ("submit", "button", "reset", "image"))):
+            self.forms[-1]["open_fields"] += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "form":
+            self._open = False
+
+
+def _same_text(a: Any, b: Any) -> bool:
+    return " ".join(str(a if a is not None else "").split()) == " ".join(str(b if b is not None else "").split())
+
+
+def confirmation_form(body: str, url: str, sent: Any) -> dict[str, str] | None:
+    """The hidden fields of an 'are you sure?' page, or None.
+
+    Such a page answers a form POST with HTTP 200 and changes nothing. It is recognised by structure, not wording: its form
+    posts back to the same address, repeats every value that was sent, adds at least one more and leaves nothing to fill in.
+    """
+    if not isinstance(sent, dict) or not sent:
+        return None
+    parser = _FormParser()
+    try:
+        parser.feed(body)
+    except Exception:
+        return None
+    for form in parser.forms:
+        target = urllib.parse.urljoin(url, form["action"] or url)
+        hidden = form["hidden"]
+        if (
+            form["method"] == "post"
+            and not form["open_fields"]
+            and urllib.parse.urlsplit(target)[:3] == urllib.parse.urlsplit(url)[:3]
+            and all(k in hidden and _same_text(hidden[k], v) for k, v in sent.items())
+            and set(hidden) - set(sent)
+        ):
+            return dict(hidden)
+    return None
+
+
+def visible_text(body: str, limit: int = 400) -> str:
+    """What a person would read on the page, so that the start of the reply is not just its style sheet."""
+    text = re.sub(r"(?is)<(style|script)\b.*?</\1>", " ", body)
+    return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", text)).split())[:limit]
 
 
 def _load_ledger() -> dict[str, Any]:
@@ -88,6 +152,22 @@ def canonical_mutation_key(mut: dict[str, Any]) -> str:
 
 
 def _send_http_mutation(mut: dict[str, Any], cookie_header: str) -> dict[str, Any]:
+    """Send one approved change and, if the site only asks to confirm exactly that change, confirm it once."""
+    res = _send_once(mut, cookie_header)
+    sent = mut.get("form") if isinstance(mut.get("form"), dict) else mut.get("data")
+    url = str(mut.get("url") or mut.get("endpoint") or "").strip()
+    page = str(res.pop("_body", ""))
+    fields = confirmation_form(page, url, sent) if res.get("status") == 200 else None
+    if fields is None:
+        return res
+    second = _send_once({**{k: v for k, v in mut.items() if k not in ("data", "json", "body")}, "form": fields}, cookie_header)
+    page = str(second.pop("_body", ""))
+    if second.get("status") == 200 and confirmation_form(page, url, sent) is not None:
+        return {**second, "ok": False, "error": f"The site asks to confirm again and saved nothing: {visible_text(page, 300)}"}
+    return {**second, "confirmed": "the site asked to confirm this change and the harness confirmed it"}
+
+
+def _send_once(mut: dict[str, Any], cookie_header: str) -> dict[str, Any]:
     """Execute one HTTP mutation without auto-following redirects; treats 2xx and 302/303 as committed."""
     method = str(mut.get("method") or "POST").strip().upper()
     url = str(mut.get("url") or mut.get("endpoint") or "").strip()
@@ -127,12 +207,13 @@ def _send_http_mutation(mut: dict[str, Any], cookie_header: str) -> dict[str, An
     try:
         with opener.open(req, timeout=25) as resp:
             status = int(getattr(resp, "status", 200))
-            body = resp.read(2048).decode("utf-8", errors="replace")
+            body = resp.read(500_000).decode("utf-8", errors="replace")
             return {
                 "ok": 200 <= status < 400,
                 "status": status,
                 "location": str(resp.headers.get("Location") or ""),
-                "body_preview": body[:400],
+                "body_preview": visible_text(body),
+                "_body": body,
             }
     except urllib.error.HTTPError as exc:
         status = int(getattr(exc, "code", 0) or 0)
@@ -144,7 +225,7 @@ def _send_http_mutation(mut: dict[str, Any], cookie_header: str) -> dict[str, An
         # HTTP 301/302/303 after POST in form-based web apps means the mutation succeeded!
         if status in (301, 302, 303):
             loc = str(exc.headers.get("Location") or "") if getattr(exc, "headers", None) else ""
-            return {"ok": True, "status": status, "location": loc, "body_preview": body[:400]}
+            return {"ok": True, "status": status, "location": loc, "body_preview": visible_text(body)}
         return {"ok": False, "status": status, "error": f"HTTP {status}: {body[:300]}"}
     except Exception as exc:
         return {"ok": False, "status": 0, "error": f"{type(exc).__name__}: {exc}"}

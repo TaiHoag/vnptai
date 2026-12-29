@@ -208,8 +208,10 @@ def build_system_prompt(
             "3. **Scope Manifest First:** Before any irreversible click, discover ALL items across all pages/scrolls and record "
             "them in `update_state(gui_scope_manifest={item_id: {in_scope, decision, reason_code, status}})`. "
             "Verify every policy rule in Python if arithmetic/limits/balances apply.\n"
-            "4. **Verified Commits:** Execute every Approve/Reject/Save/Submit/Send click via `gui_act_commit(item_id, x, y, ...)` "
-            "and confirm visual state change on screen. NEVER touch out-of-scope items. "
+            "4. **Verified Commits:** Execute every Approve/Reject/Save/Submit/Send click via `gui_act_commit(item_id, x, y, ...)`. Never press such a button to see how the app reacts: it saves at once. "
+            "The item is done ONLY when the result has `ok: true`; if it returns `next_step` (open dialog, missing reason), "
+            "finish that step for the same item_id at once. Decide and commit items ONE BY ONE as you read them; do not save all "
+            "commits for the end. Put every fact you read into `screen_notes`, because older screenshots are removed. NEVER touch out-of-scope items. "
             "If `/app/output/` deliverables are also required, stage them under `/tmp/work/staged_output/` and call `submit_action_plan`.\n"
             "5. **Hard Completion:** Do NOT call `finish_task` until every `in_scope` item is `COMMITTED_VERIFIED` on screen."
         )
@@ -222,12 +224,14 @@ def build_system_prompt(
             "3. **Unified Verified Solver (`/tmp/work/solver.py`):** Write ONE clean, data-driven, strictly read-only Python script "
             "that reads raw extracted/input files, enforces EVERY policy rule, exception, date/period boundary "
             "(for closing-day / period-shift rules, check BOTH outflows shifted out AND prior-period events shifted INTO the target period), "
-            "and chronological addendum/override literally, asserts non-zero parsed rows & arithmetic invariants, stages deliverables directly under "
-            "`/tmp/work/staged_output/<rel_path>`, and prints a concise per-record verification trace to stdout.\n"
+            "and chronological addendum/override literally, checks non-zero parsed rows & arithmetic invariants (print `WARNING: ...` when one fails; an `assert` would hide all results), stages deliverables directly under "
+            "`/tmp/work/staged_output/<rel_path>`, and prints a concise per-record verification trace to stdout. "
+            "Pass `then_run='python3 /tmp/work/solver.py'` to `write_file`/`patch_file` so that editing and running take ONE turn. "
+            "After a crash, search the whole script for the same mistake and fix every place in one edit, not one per turn.\n"
             "4. **Transactional Commit via `submit_action_plan`:** Pass `outputs`, `policy_checklist` (one entry per policy clause), "
-            "`solver_path`, and for state-mutating tasks either structured `external_mutations` (with `idempotency_key`, `method`, `url`, `json`/`form`) "
+            "`solver_path`, and for state-mutating tasks the changes as a JSON list that the solver writes to `/tmp/work/mutations.json` (entries with `idempotency_key`, `method`, `url`, `json`/`form`), passed as `mutations_file` so that you never retype a value, "
             "OR a verified one-shot `commit_script` (e.g. `/tmp/work/commit_mutations.py`). On Gate APPROVE, the harness AUTOMATICALLY and IDEMPOTENTLY "
-            "promotes outputs to `/app/output/` and executes your mutations ONCE — NEVER manually re-send mutations after APPROVE!\n"
+            "promotes outputs to `/app/output/` and executes your mutations ONCE (files alone do not complete a task that also asks for emails, updates or approvals) — NEVER manually re-send mutations after APPROVE!\n"
             "5. **Readback & Finish:** Verify mutated HTTP state via GET (if applicable) and call `finish_task`."
         )
 
@@ -258,7 +262,7 @@ def _sort_policy_docs_chronological(docs: list[dict[str, Any]]) -> list[dict[str
     def _key(doc: dict[str, Any]) -> tuple[int, int, str]:
         path = str(doc.get("path") or "").lower()
         hints = doc.get("override_hints") or []
-        dates = doc.get("dates") or []
+        dates = doc.get("detected_dates") or doc.get("dates") or []
         is_ovr = 0 if (hints or any(k in path for k in ("bo_sung", "phu_luc", "addendum", "override", "errata", "dinh_chinh", "dieu_chinh"))) else 1
         date_rank = 0
         if dates:
@@ -393,6 +397,20 @@ def format_manifest_block(instruction: str, manifest: EnvManifest) -> str:
             deep_blob = deep_blob[:2_490].rstrip() + "\n..."
         block += deep_blob + "\n\n"
 
+    digest = getattr(manifest, "site_digest", None) or {}
+    if isinstance(digest, dict) and digest.get("path"):
+        block += (
+            f"### SITE DIGEST (`{digest['path']}`, {digest.get('chars')} chars)\n"
+            f"_Already fetched: every list page, {digest.get('detail_pages')} linked detail pages, all mail, and "
+            f"{digest.get('attachments')} attachments (paths at the end of the file). Do NOT fetch these again._\n"
+        )
+        if digest.get("large_lists"):
+            block += f"_Large lists, only sampled; page through them inside your solver: {digest['large_lists']}_\n"
+        if digest.get("text"):
+            block += f"```\n{digest['text']}\n```\n\n"
+        else:
+            block += f"_Read it first, in one or two commands: `head -c 9000 {digest['path']}`, then `tail -c +9001`._\n\n"
+
     if priority_docs:
         shown = priority_docs[:40]
         extra_note = f"\n- ... ({len(priority_docs) - 40} more in /tmp/work/manifest.json)" if len(priority_docs) > 40 else ""
@@ -481,7 +499,7 @@ def format_manifest_block(instruction: str, manifest: EnvManifest) -> str:
             xl_chunks.append(f"#### {doc.get('path')}{note}\n```json\n{snippet}\n```")
             if used_xl >= 5_000:
                 break
-        block += "### PRE-EXTRACTED EXCEL WORKBOOKS (STDLIB JSON — read `row['cols']['A']`)\n" + "\n\n".join(xl_chunks) + "\n\n"
+        block += "### PRE-EXTRACTED EXCEL WORKBOOKS (STDLIB JSON)\n_Layout of each saved file: `json['sheets'][<sheet name>]` is a list of `{'row': n, 'cols': {'A': value}}`._\n" + "\n\n".join(xl_chunks) + "\n\n"
 
     if manifest.is_gui:
         block += "Start by calling `gui_observe` to inspect the live screen."

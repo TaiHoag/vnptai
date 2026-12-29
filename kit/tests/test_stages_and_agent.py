@@ -235,8 +235,8 @@ class TestStagesAndAgent(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught, len(seeded_neg))
 
     def test_v6_version(self) -> None:
-        self.assertEqual(__version__, "6.6.0")
-        self.assertEqual(self.agent.version(), "6.6.0")
+        self.assertEqual(__version__, "7.5.1")
+        self.assertEqual(self.agent.version(), "7.5.1")
 
     async def test_prober_populates_portal_map_end_to_end(self) -> None:
         portal_entries = [
@@ -469,7 +469,7 @@ class TestStagesAndAgent(unittest.IsolatedAsyncioTestCase):
             box="", page=1, use_pro=True, memory=mem,
         )
         self.assertEqual(len(vision_calls), 2)
-        self.assertEqual(vision_calls[0]["tier"], "v-swift")
+        self.assertEqual(vision_calls[0]["tier"], "v-flash")
         self.assertEqual(vision_calls[0]["max_tokens"], 1536)
         self.assertIn("concise structured extraction", vision_calls[0]["messages"][0]["content"])
         self.assertEqual(vision_calls[1]["tier"], "v-pro")
@@ -746,9 +746,8 @@ class TestStagesAndAgent(unittest.IsolatedAsyncioTestCase):
                     escalate_pro=False,
                 )
         self.assertTrue(out["ok"])
-        self.assertIn("bookmark 'obs_001'", out["summary"])
-        self.assertIn("obs_001", mem.state["bookmarks"])
-        self.assertLess(len(out["summary"]), 4000)
+        self.assertEqual(out["index"]["ok_pages"], 25)
+        self.assertLess(len(out["summary"]), 10_000)
 
     async def test_v53_post_audit_rejects_stale_rejected_hashes_scratch_and_sentinels(self) -> None:
         from unittest.mock import patch

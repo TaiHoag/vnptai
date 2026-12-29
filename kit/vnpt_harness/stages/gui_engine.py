@@ -5,17 +5,19 @@ Key v6 upgrades:
 - Supports exact `(x, y)` directly in `gui_act_commit` (avoiding redundant grounder round-trips) while
   drawing a 1:1 crosshair crop for pre-click target & scope verification.
 - Batched reversible macros (`act_reversible`) for form fills, tab switches, scrolling, and row navigation.
-- Automatically syncs `gui_scope_manifest` status to `COMMITTED_VERIFIED` ONLY when post-click `diff_pct > 0`.
+- Marks an item committed only after a post-click check; confirmation dialogs are completed automatically.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import shlex
 from typing import Any
 
 from harbor.environments.base import BaseEnvironment
 
+from ..control_plane.container_io import exec_safe
 from ..control_plane.budget import BudgetAndTimeGovernor
 from ..control_plane.dispatcher import ModelDispatcher
 from ..control_plane.memory import MemoryAndLivelockPlane
@@ -86,7 +88,27 @@ _REVERSIBLE_HINTS = (
     "shift+home",
 )
 
+_DECISION_LABEL_RE = re.compile(
+    r"^(?:(?:nút|nut|button|btn|bấm|bam|nhấn|nhan|click|press)\W+)*"
+    r"(?:(?:không|khong|do not|don't)\s+)?"
+    r"(?:approve|reject|submit|save|send|delete|confirm|commit|phê duyệt|phe duyet|duyệt|duyet|chấp thuận|chap thuan|chấp nhận|chap nhan"
+    r"|đồng ý|dong y|từ chối|tu choi|bác bỏ|bac bo|xác nhận|xac nhan|lưu|luu|gửi|gui|xóa|xoá|xoa|hủy phiếu|huy phieu|hủy đơn|huy don)(?!\w)"
+)
+
+
+def names_decision_button(labels: Any) -> str:
+    """The first label that names a button which saves a decision, else ''. Only the start counts: a row may contain 'Từ chối'."""
+    for raw in [labels] if isinstance(labels, str) else list(labels or []):
+        text = " ".join(str(raw).lower().split()).strip("'\"[](): ")
+        if _DECISION_LABEL_RE.match(text) and not any(h in text for h in ("ô nhập", "bộ lọc", "nội dung ô", "dropdown", "tab ")):
+            return str(raw)
+    return ""
+
+
 _SUBMIT_KEYS = ("enter", "return", "space")
+_MAX_CONFIRM_CLICKS = 2
+STATUS_DONE = "COMMITTED"
+STATUS_AWAITING = "CLICKED_AWAITING_CONFIRMATION"
 
 
 def is_irreversible(
@@ -176,9 +198,17 @@ class GUIEngine:
         self.last_ui_boxes: list[dict[str, Any]] = []
         self.last_size: tuple[int, int] = (1280, 720)
         self.modal_active: bool = False
+        self.last_frame_paths: set[str] = set()
         self.visited_transitions: set[tuple[str, str]] = set()
 
+    def is_attached_frame(self, path: str) -> bool:
+        """True for the newest screenshot, which the model already sees in its context."""
+        return bool(path) and path.strip() in self.last_frame_paths
+
     def _update_cached_frame(self, data: dict[str, Any]) -> None:
+        paths = {str(data[k]) for k in ("raw_path", "annotated_path") if data.get(k)}
+        if paths:
+            self.last_frame_paths = paths
         if "screen_hash" in data:
             self.last_screen_hash = data["screen_hash"]
         if data.get("annotated_b64"):
@@ -208,7 +238,7 @@ class GUIEngine:
         cmd = "python3 /tmp/work/gui_driver.py capture"
         if rotate_deg:
             cmd += f" --rotate-deg {int(rotate_deg)}"
-        res = await env.exec(cmd, timeout_sec=30)
+        res = await exec_safe(env, cmd, timeout_sec=30)
         data = _parse_json_obj(res.stdout or "")
         if not data:
             return {
@@ -239,7 +269,7 @@ class GUIEngine:
         )
         if x is not None and y is not None:
             cmd += f" --x {int(x)} --y {int(y)}"
-        res = await env.exec(cmd, timeout_sec=60)
+        res = await exec_safe(env, cmd, timeout_sec=60)
         data = _parse_json_obj(res.stdout or "")
         if not data or not data.get("frames"):
             return {
@@ -264,7 +294,7 @@ class GUIEngine:
         cmd = f"python3 /tmp/work/gui_driver.py crop --box {shlex.quote(box)}"
         if mark_xy is not None:
             cmd += f" --mark-x {int(mark_xy[0])} --mark-y {int(mark_xy[1])}"
-        res = await env.exec(cmd, timeout_sec=20)
+        res = await exec_safe(env, cmd, timeout_sec=20)
         data = _parse_json_obj(res.stdout or "")
         if not data:
             return {
@@ -336,7 +366,7 @@ class GUIEngine:
                 ],
             },
         ]
-        tier = "v-pro" if use_pro else "v-swift"
+        tier = "v-pro" if use_pro else "v-flash"
         res = await self.dispatcher.complete(
             tier=tier,
             messages=messages,
@@ -379,7 +409,16 @@ class GUIEngine:
     async def execute_ops(self, env: BaseEnvironment, ops: list[dict[str, Any]]) -> dict[str, Any]:
         ops_str = json.dumps(ops, ensure_ascii=False)
         cmd = f"python3 /tmp/work/gui_driver.py act --ops-json {shlex.quote(ops_str)}"
-        res = await env.exec(cmd, timeout_sec=40)
+        waits = sum(float(op.get("ms") or 0) / 1000.0 for op in ops if isinstance(op, dict))
+        res = await exec_safe(env, cmd, timeout_sec=int(25 + min(30.0, waits)))
+        if res.return_code == 124:
+            return {
+                "ok": False,
+                "error": (
+                    "The screen did not answer in time. The action MAY already have been carried out: call `gui_observe` and check "
+                    "the screen before repeating it."
+                ),
+            }
         data = _parse_json_obj(res.stdout or "")
         if not data:
             return {
@@ -399,6 +438,7 @@ class GUIEngine:
         ops: list[dict[str, Any]],
         intent_text: str = "",
         target_description: str | None = None,
+        clicks_on: list[str] | None = None,
         modal_active: bool | None = None,
         parent_step_id: int | None = None,
         parent_tool_call_id: str | None = None,
@@ -440,7 +480,7 @@ class GUIEngine:
                 op["y"] = int(grounded["y"])
                 matched_label = str(grounded.get("matched_label", "")) or matched_label
 
-        if is_irreversible(
+        if (named := names_decision_button(clicks_on)) or is_irreversible(
             intent_text=intent_text,
             matched_label=matched_label,
             ops=cloned_ops,
@@ -451,7 +491,8 @@ class GUIEngine:
                 "ok": False,
                 "blocked": True,
                 "error": (
-                    "INTERCEPTED: Action looks irreversible (approve/reject/save/submit/send/delete or modal submit). "
+                    (f"{named!r}: " if named else "")
+                    + "INTERCEPTED: Action looks irreversible (approve/reject/save/submit/send/delete or modal submit). "
                     "Use `gui_act_commit` with exact (x, y) so pre-click crosshair verification runs."
                 ),
             }
@@ -471,6 +512,73 @@ class GUIEngine:
             summary["loop_hint"] = "REPEATED NO-OP ACTION on unchanged screen hash — change approach or coordinates."
         return summary
 
+    async def _check_click_result(
+        self,
+        *,
+        item_id: str,
+        target_description: str,
+        parent_step_id: int | None,
+        parent_tool_call_id: str | None,
+    ) -> dict[str, Any]:
+        """Look at the screen after an irreversible click: is the action final, or is a dialog still waiting?
+
+        Approve/Reject buttons in these apps often open a second step. Treating the first click as final marked
+        items as committed that were never saved, and then blocked the confirming click as a duplicate.
+        """
+        if not self.last_annotated_b64 or self.governor.remaining_sec() < 20.0:
+            return {"state": "UNKNOWN"}
+        try:
+            res = await self.dispatcher.complete(
+                tier="v-pro",
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            "A button was just clicked in a business app. Judge ONLY from the current screenshot (with pixel rulers).\n"
+                            "DONE: the item shows its new status, a success message is shown, or the saved form is confirmed.\n"
+                            "NEEDS_CONFIRM: a dialog or panel asks to confirm the SAME action and nothing else is missing; give the "
+                            "confirm button centre in confirm_xy.\n"
+                            "NEEDS_INPUT: a reason, code or required field must still be filled in before it can be confirmed.\n"
+                            "NOT_DONE: an error is shown, or the item still has its old status and no dialog is open.\n"
+                            'Return ONLY JSON: {"state": "DONE|NEEDS_CONFIRM|NEEDS_INPUT|NOT_DONE", "confirm_xy": [x, y] | null, "seen": "short quote"}'
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{self.last_annotated_b64}"}},
+                            {"type": "text", "text": f"Item: {item_id}\nIntended action: {target_description}"},
+                        ],
+                    },
+                ],
+                reasoning_effort=None,
+                max_tokens=400,
+                response_format={"type": "json_object"},
+                log_subcall_stage="gui_click_result",
+                parent_step_id=parent_step_id,
+                parent_tool_call_id=parent_tool_call_id,
+            )
+        except Exception as exc:
+            return {"state": "UNKNOWN", "seen": f"check failed: {type(exc).__name__}"}
+        parsed = _parse_json_obj(res.content)
+        state = str(parsed.get("state") or "").strip().upper()
+        if state not in ("DONE", "NEEDS_CONFIRM", "NEEDS_INPUT", "NOT_DONE"):
+            state = "UNKNOWN"
+        xy = parsed.get("confirm_xy")
+        w, h = self.last_size
+        valid_xy = (
+            isinstance(xy, list)
+            and len(xy) == 2
+            and all(isinstance(v, (int, float)) for v in xy)
+            and 0 <= xy[0] < w
+            and 0 <= xy[1] < h
+        )
+        return {
+            "state": state,
+            "confirm_xy": [int(xy[0]), int(xy[1])] if valid_xy else None,
+            "seen": str(parsed.get("seen") or "")[:200],
+        }
+
     async def act_commit(
         self,
         *,
@@ -486,6 +594,7 @@ class GUIEngine:
         x: int | None = None,
         y: int | None = None,
         extra_ops_after_click: list[dict[str, Any]] | None = None,
+        recommit: bool = False,
         parent_step_id: int | None = None,
         parent_tool_call_id: str | None = None,
     ) -> tuple[dict[str, Any], GateVerdict, str]:
@@ -541,6 +650,7 @@ class GUIEngine:
                 "scope_attributes": scope_attributes,
                 "reason_code": reason_code,
                 "evidence_summary": evidence_summary,
+                "recommit": recommit,
             }
             return await self.gate.verify_gui_action(
                 env=env,
@@ -606,6 +716,53 @@ class GUIEngine:
             )
             return summary, verdict, critic_resp_id
 
+        # A click that opened a dialog is not a finished action: confirm it, or hand it back to the model.
+        result = await self._check_click_result(
+            item_id=item_id,
+            target_description=target_description,
+            parent_step_id=parent_step_id,
+            parent_tool_call_id=parent_tool_call_id,
+        )
+        confirm_clicks: list[list[int]] = []
+        while (
+            result["state"] == "NEEDS_CONFIRM" and result.get("confirm_xy") and len(confirm_clicks) < _MAX_CONFIRM_CLICKS
+        ):
+            cx, cy = result["confirm_xy"]
+            confirm_clicks.append([cx, cy])
+            confirm_res = await self.execute_ops(env, [{"action": "click", "x": cx, "y": cy}])
+            if confirm_res.get("error"):
+                result = {"state": "NOT_DONE", "seen": str(confirm_res["error"])[:200]}
+                break
+            summary.update({k: v for k, v in confirm_res.items() if k != "annotated_b64"})
+            result = await self._check_click_result(
+                item_id=item_id,
+                target_description=target_description,
+                parent_step_id=parent_step_id,
+                parent_tool_call_id=parent_tool_call_id,
+            )
+        summary["click_result"] = result["state"]
+        summary["screen_says"] = result.get("seen", "")
+        if confirm_clicks:
+            summary["confirm_clicks"] = confirm_clicks
+
+        manifest_map = self.memory.state.setdefault("gui_scope_manifest", {})
+        entry = manifest_map.get(item_id) if isinstance(manifest_map, dict) else None
+        if result["state"] in ("NEEDS_CONFIRM", "NEEDS_INPUT", "NOT_DONE"):
+            self.memory.state["items_status"][item_id] = STATUS_AWAITING
+            if isinstance(entry, dict):
+                entry["status"] = "PENDING"
+            await self.memory.sync_state_to_container(env)
+            summary["ok"] = False
+            summary["next_step"] = {
+                "NEEDS_CONFIRM": "A confirmation is still open. Click its confirm button with `gui_act_commit` for the SAME item_id.",
+                "NEEDS_INPUT": (
+                    "The dialog needs a reason or field. Fill it with `gui_act_reversible`, then click the confirm button "
+                    "with `gui_act_commit` for the SAME item_id."
+                ),
+                "NOT_DONE": "The item was NOT changed. Read the attached screenshot, correct the cause, and commit again.",
+            }[result["state"]]
+            return summary, verdict, critic_resp_id
+
         self.memory.record_commit(
             item_id,
             {
@@ -614,12 +771,10 @@ class GUIEngine:
                 "xy": [int(grounded["x"]), int(grounded["y"])],
                 "reason_code": reason_code,
                 "diff_pct": exec_res.get("diff_pct"),
+                "verified": result["state"] == "DONE",
             },
         )
-        # Keep gui_scope_manifest synchronized automatically!
-        manifest_map = self.memory.state.setdefault("gui_scope_manifest", {})
         if isinstance(manifest_map, dict):
-            entry = manifest_map.get(item_id)
             if isinstance(entry, dict):
                 entry["status"] = "COMMITTED_VERIFIED"
             else:

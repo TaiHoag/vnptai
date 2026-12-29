@@ -35,7 +35,7 @@ Model do BTC cấp, như nhau cho mọi đội; thứ được chấm là harnes
    ```
 
    Tên model ghi đúng như tài liệu, cách nhau dấu phẩy.
-   Hạn mức hiện tại của mỗi key là 150 triệu token, tính chung cho cả ba model; nếu có thay đổi, BTC sẽ thông báo tới các đội.
+   Hạn mức hiện tại của mỗi key là 150 triệu token mỗi ngày cho cả ba model (V-Flash 60, V-Swift 50, V-Pro 40 triệu; xem API guide v1.2); nếu có thay đổi, BTC sẽ thông báo tới các đội.
    Không đưa file này vào git và không gửi cho ai.
 4. Kiểm máy, gồm cả việc gateway nhận key và phục vụ từng model trong `VNPTAI_MODELS`:
 

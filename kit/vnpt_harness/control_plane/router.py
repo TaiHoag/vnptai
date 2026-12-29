@@ -1,7 +1,7 @@
 """Layer [O] v6.0 Pro-First Deterministic Task Router & Recovery Controller.
 
 Design invariants (accuracy & consistency first):
-- `v-pro` is ALWAYS the main-loop brain (zero split-brain `v-swift` flailing).
+- `v-pro` runs every main-loop turn.
 - `v-flash` is STRICTLY banned from the main loop and from all mutation/commit steps
   (reserved exclusively for stateless read-only parallel leaf extraction tools).
 - Adaptive `reasoning_effort` on `v-pro`: `medium` for planning, solving, debugging,
@@ -222,10 +222,10 @@ class DecisionRouter:
         max_pro_rescues: int = MAX_MAIN_LOOP_PRO_RESCUES,
         last_tool_name: str = "",
     ) -> tuple[str, bool, str | None]:
-        """v6.6 Pro-First turn selection: `v-pro` brain; `v-swift` only for post-approve wrap-up & GUI nav.
+        """Choose reasoning effort. `v-pro` runs every main-loop turn; wrap-up turns skip reasoning.
 
-        NEVER returns `v-flash`. Non-GUI `extract_solve` turns ALWAYS stay on `v-pro` so `v-swift`
-        cannot truncate or introduce split-brain bugs when authoring `/tmp/work/solver.py`.
+        `v-swift` is not used here: in GUI tasks it mostly asked another call to read the screen for it, and
+        the public quota is split 6:5:4 once a team uses all three models, which lowers the `v-pro` share.
         """
         _ = (approx_prompt_chars, allow_pro_escalation, pro_rescue_turns, max_pro_rescues)
         hard_livelock = bool(livelock_alert) and not str(livelock_alert).startswith("BATCHING NUDGE")
@@ -239,19 +239,16 @@ class DecisionRouter:
         if hard_livelock or consecutive_errors >= 1 or consecutive_semantic_errors >= 1 or livelock_count >= 1:
             return "v-pro", False, "medium"
 
-        # 3. Post-commit / post-approve wrap-up: pending mutations keep `v-pro:medium`; finished readback/finish uses fast `v-swift`.
+        # 3. After approval: pending mutations keep reasoning; readback and finish do not need it.
         is_gui = bool(route and route.topology in ("GUI_X11", "GUI_HTTP"))
         if (commit_mode == "full_commit" or gate_approved) and not is_gui:
-            return ("v-pro", False, "medium") if has_pending_mutations else ("v-swift", False, None)
+            return ("v-pro", False, "medium") if has_pending_mutations else ("v-pro", False, None)
 
-        # 4. GUI tasks: `v-pro:medium` owns planning, sweep reading, crop zooms, and commits;
-        #    `v-swift` (~2.5s) handles rapid sequential reversible navigation steps.
+        # 4. GUI: one model reads the screenshot and acts on it. Plain navigation needs less reasoning.
         if is_gui:
-            if last_tool_name == "gui_act_reversible" and step_idx > 0:
-                return "v-swift", False, None
-            return "v-pro", False, "medium"
+            return "v-pro", False, ("low" if last_tool_name == "gui_act_reversible" and step_idx > 0 else "medium")
 
-        # 5. Standard CLI / BIZ_HTTP turns: keep `v-pro` throughout (zero `v-swift` split-brain).
+        # 5. Standard CLI / BIZ_HTTP turns.
         if step_idx == 0:
             return "v-pro", False, "medium"
         if route is not None and route.default_effort == "low":

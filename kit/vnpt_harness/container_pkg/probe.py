@@ -12,6 +12,7 @@ import socket
 import subprocess
 import sys
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -23,6 +24,7 @@ if _HERE not in sys.path:
 
 from _http_client import (
     discover_portal_links,
+    fetch_file,
     http_get,
     normalize_session_cookie,
     parse_html_structured,
@@ -940,6 +942,159 @@ def _dump_mail_inbox(
     }
 
 
+_DIGEST_MAX_DETAILS = 40
+_DIGEST_MAX_ROWS = 60
+_DIGEST_MAX_FILES = 12
+_ACTION_LINK_RE = re.compile(
+    r"(?:logout|dang-xuat|delete|remove|approve|reject|cancel|confirm|/xoa|/huy|/duyet|/tu-choi|/xac-nhan|/gui(?:$|[/?]))",
+    re.IGNORECASE,
+)
+
+
+def _table_lines(table: dict[str, Any], max_rows: int) -> list[str]:
+    rows = table.get("rows") or []  # includes the header row
+    lines = [" | ".join(" ".join(str(c).split()) for c in row) for row in rows[:max_rows]]
+    if len(rows) > max_rows:
+        lines.append(f"... {len(rows) - max_rows} more rows on this page")
+    return lines
+
+
+def _build_site_digest(
+    *,
+    save_dir: Path,
+    cookie_str: str,
+    secrets: list[str],
+    deadline: float,
+) -> dict[str, Any]:
+    """Write one plain-text file with every list, linked detail page and message already fetched.
+
+    Web tasks spent about 9 commands printing saved JSON and 8 fetching pages before the first solver. Long lists
+    (more linked rows than the cap) are catalogues, so only a few sample details are opened for them.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    sections: list[str] = []
+    detail_urls: list[str] = []
+    seen: set[str] = set()
+    large_lists: list[str] = []
+    pages: list[dict[str, Any]] = []
+    for saved in sorted(save_dir.glob("portal_*.json")) + sorted(save_dir.glob("nav_*.json")):
+        try:
+            page = json.loads(saved.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(page, dict):
+            pages.append(page)
+            seen.update(str(page.get(k) or "") for k in ("url", "final_url"))
+    for page in pages:
+        lines = [f"##### LIST PAGE {page.get('url')} — {page.get('title', '')}"]
+        for table in page.get("tables") or []:
+            if not isinstance(table, dict):
+                continue
+            lines.extend(_table_lines(table, _DIGEST_MAX_ROWS))
+            row_links: list[str] = []
+            for urls in table.get("row_links") or []:
+                for href in (urls or [])[:2]:
+                    href = str(href or "")
+                    parts = urllib.parse.urlsplit(href)
+                    if (
+                        parts.scheme in ("http", "https")
+                        and (parts.hostname or "").lower().endswith(".local")
+                        and href not in seen
+                        and not _ACTION_LINK_RE.search(f"{parts.path}?{parts.query}")
+                        and not _NAV_SKIP_PATH_RE.search(parts.path or "")
+                        and not _MAIL_MSG_LINK_RE.search(parts.path or "")
+                    ):
+                        seen.add(href)
+                        row_links.append(href)
+            if len(row_links) > _DIGEST_MAX_DETAILS:
+                large_lists.append(f"{page.get('url')} ({len(row_links)} linked rows on this page)")
+                row_links = row_links[:2]
+            detail_urls.extend(row_links)
+        if len(lines) > 1:
+            sections.append("\n".join(lines))
+
+    detail_urls = detail_urls[:_DIGEST_MAX_DETAILS]
+
+    def _fetch(url: str) -> tuple[str, dict[str, Any]]:
+        left = deadline - time.monotonic()
+        if left <= 0.3:
+            return url, {}
+        return url, http_get(url, session=cookie_str or None, timeout=min(3.0, left), follow_redirects=True)
+
+    fetched_details = 0
+    attachments: list[tuple[str, str]] = []
+    if detail_urls:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for url, res in pool.map(_fetch, detail_urls):
+                if not res.get("ok") or not res.get("body"):
+                    continue
+                body = _sanitize_portal_text(str(res["body"]), secrets)
+                try:
+                    parsed = parse_html_structured(body, base_url=url)
+                except Exception:
+                    continue
+                fetched_details += 1
+                attachments.extend((str(a.get("url") or ""), str(a.get("text") or "")) for a in parsed.get("attachments") or [])
+                lines = [f"##### DETAIL PAGE {url}"]
+                for table in parsed.get("tables") or []:
+                    if isinstance(table, dict):
+                        lines.extend(_table_lines(table, _DIGEST_MAX_ROWS))
+                for form in parsed.get("forms") or []:
+                    fields = [str(f.get("name") or "") for f in (form.get("fields") or []) if isinstance(f, dict)]
+                    lines.append(f"FORM {form.get('method', 'GET')} {form.get('action', '')} fields={fields}")
+                lines.append("TEXT: " + str(parsed.get("text") or "")[:2500])
+                sections.append(_sanitize_portal_text("\n".join(lines), secrets))
+
+    try:
+        inbox = json.loads((save_dir / "mail_inbox.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        inbox = {}
+    for msg in inbox.get("messages") or []:
+        attachments.extend((str(a.get("url") or ""), str(a.get("text") or "")) for a in msg.get("attachments") or [])
+        sections.append(
+            f"##### MAIL {msg.get('id')} {msg.get('url')} — {msg.get('title')}\n{msg.get('text')}\n"
+            f"ATTACHMENTS: {[a.get('url') for a in msg.get('attachments') or []]}"
+        )
+
+    saved_files: list[str] = []
+    file_dir = save_dir / "attachments"
+    seen_files: set[str] = set()
+    for url, _ in attachments:
+        parts = urllib.parse.urlsplit(url)
+        name = re.sub(r"[^\w.\-]+", "_", Path(urllib.parse.unquote(parts.path)).name)[:100]
+        if (
+            not name
+            or url in seen_files
+            or not (parts.hostname or "").lower().endswith(".local")
+            or len(saved_files) >= _DIGEST_MAX_FILES
+            or time.monotonic() >= deadline
+        ):
+            continue
+        seen_files.add(url)
+        target = file_dir / name
+        if target.exists():
+            target = file_dir / f"{len(saved_files)}_{name}"
+        res = fetch_file(url, target, cookie_file=cookie_str or None, timeout=max(0.5, min(3.0, deadline - time.monotonic())))
+        if res.get("ok"):
+            saved_files.append(f"{url} -> {target}")
+    if saved_files:
+        sections.append("##### DOWNLOADED ATTACHMENTS\n" + "\n".join(saved_files))
+    if not sections:
+        return {}
+    text = "\n\n".join(sections)
+    path = save_dir / "site_digest.txt"
+    path.write_text(text, encoding="utf-8")
+    return {
+        "path": str(path),
+        "chars": len(text),
+        "detail_pages": fetched_details,
+        "attachments": len(saved_files),
+        "large_lists": large_lists[:5],
+        "text": text if len(text) <= 9_000 else "",
+    }
+
+
 def _probe_biz_http_readiness(
     hosts: list[str],
     instruction_urls: list[str],
@@ -1237,12 +1392,12 @@ def _extract_doc_text(p: Path, pdf_deadline: float) -> tuple[str, bool]:
     ext = p.suffix.lower()
     if ext in (".txt", ".md"):
         try:
-            return p.read_bytes().decode("utf-8-sig", errors="replace"), False
+            return unicodedata.normalize("NFC", p.read_bytes().decode("utf-8-sig", errors="replace")), False
         except Exception:
             return "", False
     if ext == ".docx":
         try:
-            return dump_docx(p), False
+            return unicodedata.normalize("NFC", dump_docx(p)), False
         except Exception:
             return "", False
     if ext == ".pdf":
@@ -1257,7 +1412,7 @@ def _extract_doc_text(p: Path, pdf_deadline: float) -> tuple[str, bool]:
                     timeout=min(8.0, remaining),
                     stderr=subprocess.DEVNULL,
                 )
-                return txt, False
+                return unicodedata.normalize("NFC", txt), False
             except subprocess.TimeoutExpired:
                 return "", True
             except Exception:
@@ -1445,9 +1600,6 @@ def _inventory_and_extract(
                     except OSError:
                         pass
 
-                    map_budget = max(0, 60_000 - total_map_chars)
-                    map_preview = text[: min(25_000, map_budget)]
-                    total_map_chars += len(map_preview)
                     policy_docs_map[rel_str] = {
                         "path": rel_str,
                         "name": p.name,
@@ -1458,12 +1610,9 @@ def _inventory_and_extract(
                         "saved_path": str(saved_path),
                         "total_chars": len(text),
                         "scanned_pdf": False,
-                        "text_preview": map_preview,
+                        "text_preview": text,  # shortened below, once every document is known
                     }
 
-                    man_budget = max(0, 14_000 - total_manifest_chars)
-                    man_preview = text[: min(4_000, man_budget)]
-                    total_manifest_chars += len(man_preview)
                     policy_summary.append({
                         "path": rel_str,
                         "name": p.name,
@@ -1473,22 +1622,29 @@ def _inventory_and_extract(
                         "override_hints": hints,
                         "saved_path": str(saved_path),
                         "total_chars": len(text),
-                        "truncated": len(text) > len(man_preview),
+                        "truncated": False,
                         "scanned_pdf": False,
-                        "preview": man_preview,
+                        "preview": text,
                     })
 
             all_items.append(entry)
 
-    # Sort policy docs chronologically by latest detected date (undated last, tie-break path).
-    def _chrono_key(doc: dict[str, Any]) -> tuple[int, str, str]:
+    # Amendments first, then newest first, so that a preview budget never cuts the rule that is in force.
+    def _priority_key(doc: dict[str, Any]) -> tuple[int, int, str]:
         dates = doc.get("detected_dates") or []
-        if dates:
-            return (0, dates[-1], doc.get("path", ""))
-        return (1, "", doc.get("path", ""))
+        newest = -int(max(dates).replace("-", "")) if dates else 0
+        return (0 if doc.get("override_hints") else 1, newest, doc.get("path", ""))
 
-    policy_summary.sort(key=_chrono_key)
-    ordered_policy_map = dict(sorted(policy_docs_map.items(), key=lambda kv: _chrono_key(kv[1])))
+    policy_summary.sort(key=_priority_key)
+    ordered_policy_map = dict(sorted(policy_docs_map.items(), key=lambda kv: _priority_key(kv[1])))
+    for doc in policy_summary:
+        cut = doc["preview"][: min(12_000, max(0, 24_000 - total_manifest_chars))]
+        total_manifest_chars += len(cut)
+        doc["truncated"] = doc["truncated"] or len(cut) < len(doc["preview"])
+        doc["preview"] = cut
+    for doc in ordered_policy_map.values():
+        doc["text_preview"] = doc["text_preview"][: min(25_000, max(0, 60_000 - total_map_chars))]
+        total_map_chars += len(doc["text_preview"])
 
     return (
         all_items,
@@ -1538,12 +1694,24 @@ def main() -> None:
     spa_api_catalog: dict[str, Any] = {}
     nav_pages: list[dict[str, Any]] = []
     mail_inbox: dict[str, Any] = {}
+    site_digest: dict[str, Any] = {}
     if topology == "GUI_HTTP":
         readiness: dict[str, Any] = _probe_gui_http_readiness()
     elif topology == "GUI_X11":
         readiness = _probe_gui_x11_readiness()
     elif topology == "BIZ_HTTP":
         readiness, portal_map, spa_api_catalog, nav_pages, mail_inbox = _probe_biz_http_readiness(hosts, instruction_urls)
+        try:
+            session_file = Path("/app/.session")
+            cookie = normalize_session_cookie(session_file) if session_file.is_file() else ""
+            site_digest = _build_site_digest(
+                save_dir=WORK / "extracted",
+                cookie_str=cookie,
+                secrets=_extract_cookie_secrets(cookie),
+                deadline=time.monotonic() + 8.0,
+            )
+        except Exception as exc:  # The digest is a shortcut; the task can proceed without it.
+            site_digest = {"error": f"{type(exc).__name__}: {str(exc)[:160]}"}
     else:
         readiness = {"ok": True, "mode": "CLI_DATA"}
 
@@ -1605,6 +1773,7 @@ def main() -> None:
         "spa_api_catalog": spa_api_catalog,
         "nav_pages": nav_pages[:12],
         "mail_inbox": mail_inbox,
+        "site_digest": site_digest,
         "probe_elapsed_sec": round(time.monotonic() - t0, 3),
         "capabilities": {
             "python": {

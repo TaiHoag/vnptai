@@ -61,6 +61,9 @@ class BudgetAndTimeGovernor:
     total_llm_ms: int = 0
     total_tool_ms: int = 0
     total_retry_sleep_ms: int = 0
+    total_pacing_wait_ms: int = 0
+    rate_limit_errors: int = 0
+    completion: str = ""
     retry_count: int = 0
     overflow_count: int = 0
     livelock_count: int = 0
@@ -89,7 +92,7 @@ class BudgetAndTimeGovernor:
         scale = self.timeout_sec / 600.0 if self.timeout_sec > 0 else 1.0
         if elapsed >= 575.0 * scale:
             return "EMERGENCY_FLUSH"
-        if elapsed >= 540.0 * scale:
+        if elapsed >= 510.0 * scale:
             return "FINALIZE"
         if elapsed >= 330.0 * scale:
             return "CONVERGE"
@@ -256,6 +259,9 @@ class BudgetAndTimeGovernor:
             "total_llm_ms": self.total_llm_ms,
             "total_tool_ms": self.total_tool_ms,
             "total_retry_sleep_ms": self.total_retry_sleep_ms,
+            "total_pacing_wait_ms": self.total_pacing_wait_ms,
+            "rate_limit_errors": self.rate_limit_errors,
+            "completion": self.completion,
             "retry_count": self.retry_count,
             "overflow_count": self.overflow_count,
             "livelock_count": self.livelock_count,

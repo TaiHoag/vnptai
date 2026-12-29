@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import posixpath
+import re
 import shlex
 from dataclasses import dataclass
 from typing import Any
@@ -22,6 +23,7 @@ from typing import Any
 import openai
 from harbor.environments.base import BaseEnvironment
 
+from ..control_plane.container_io import exec_safe
 from ..control_plane.budget import BudgetAndTimeGovernor
 from ..control_plane.dispatcher import ModelDispatcher
 from ..control_plane.guards import (
@@ -31,8 +33,41 @@ from ..control_plane.guards import (
     strip_python_comments_for_guard,
 )
 from ._json_utils import extract_first_json_object, extract_last_json_object
+from .grounding import numbers_not_shown
+from .source_records import source_records
 
 _POLICY_DOCS_CHAR_CAP = 56_000
+# The full review took a median of 27-36 s and approved 38 of 40 plans, so it runs only when time allows.
+_FULL_REVIEW_MIN_SEC = 120.0
+# Below this there is no time left to act on a GUI rejection.
+_GUI_REJECT_MIN_SEC = 60.0
+_RECHECK_RULE = (
+    "\n\nINDEPENDENT RECHECK: `independent_recheck` is the printed output of a second script, written from the policy and the raw files "
+    "without seeing `solver_code`. FIRST compare every final value, decision and message in it with `staged_deliverables` and "
+    "`external_mutations`. For each difference, find the clause or source row that decides it. The recheck can be wrong too: judge by "
+    "the evidence, not by which one came first. "
+)
+_RECHECK_FIRST = (
+    "If the submitted value is wrong, or you cannot tell which is right, REJECT with failure_layer POLICY_SOLVER and state BOTH values, "
+    "the deciding clause, and the exact record to look up in the raw data."
+)
+_RECHECK_AGAIN = (
+    "The solver has already been asked to resolve the difference: REJECT again only if you can show that the submitted value breaks a "
+    "clause or contradicts a source row; otherwise APPROVE."
+)
+# One slow GUI check must not use up the time left for the remaining items.
+_GUI_CRITIC_MAX_SEC = 40.0
+_GUI_CRITIC_MIN_SEC = 20.0
+# Time needed to ask the reviewer again and still act on the answer.
+_REASK_MIN_SEC = 40.0
+_ITEM_ID_RE = re.compile(r"[A-Z]{1,6}-?\d{2,}(?:-\d+)?")
+
+
+def _shown(text: str, limit: int) -> str:
+    """Cut long text and say so: an unmarked cut was once taken for a syntax error, and a right answer was rejected."""
+    if len(text.encode("utf-8", errors="replace")) < limit:
+        return text
+    return text[:limit] + "\n[... cut here only for this review; the complete text exists and ran as printed in solver_output ...]"
 
 
 @dataclass
@@ -66,7 +101,7 @@ def _truncate_docs_chronological(raw_docs: dict[str, Any], char_cap: int = _POLI
     def _sort_key(item: tuple[str, Any]) -> tuple[int, int, str]:
         name, val = item
         hints = val.get("override_hints", []) if isinstance(val, dict) else []
-        dates = val.get("dates", []) if isinstance(val, dict) else []
+        dates = (val.get("detected_dates") or val.get("dates") or []) if isinstance(val, dict) else []
         low = name.lower()
         is_override = (
             0
@@ -81,12 +116,13 @@ def _truncate_docs_chronological(raw_docs: dict[str, Any], char_cap: int = _POLI
     used = 0
     per_doc_cap = max(5_000, char_cap // max(1, min(len(ordered), 6)))
     for k, v in ordered:
-        txt = v.get("text", "") if isinstance(v, dict) else str(v)
+        key = "text_preview" if isinstance(v, dict) and "text_preview" in v else "text"  # the probe writes text_preview
+        txt = v.get(key, "") if isinstance(v, dict) else str(v)
         if len(txt) > per_doc_cap:
             head = int(per_doc_cap * 0.65)
             tail = per_doc_cap - head - 60
             trimmed = f"{txt[:head]}\n...[TRUNCATED {len(txt) - head - tail} chars]...\n{txt[-tail:]}"
-            v_out = {**v, "text": trimmed} if isinstance(v, dict) else trimmed
+            v_out = {**v, key: trimmed} if isinstance(v, dict) else trimmed
         else:
             v_out = v
         cost = len(json.dumps({k: v_out}, ensure_ascii=False))
@@ -100,7 +136,7 @@ def _truncate_docs_chronological(raw_docs: dict[str, Any], char_cap: int = _POLI
 async def load_policy_docs(env: BaseEnvironment) -> tuple[dict[str, Any], str | None]:
     """Load /tmp/work/policy_docs.json cleanly; returns (docs, error_msg)."""
     try:
-        res = await env.exec("cat /tmp/work/policy_docs.json 2>/dev/null || echo '{}'", timeout_sec=15)
+        res = await exec_safe(env, "cat /tmp/work/policy_docs.json 2>/dev/null || echo '{}'", timeout_sec=15)
         if res.return_code != 0:
             return {}, f"policy_docs read rc={res.return_code}: {(res.stderr or '')[:200]}"
         raw = (res.stdout or "").strip()
@@ -192,6 +228,26 @@ def _check_duplicate_external_mutations(external_mutations: list[Any]) -> str | 
     return None
 
 
+def unbacked_item_ids(staged_files: list[Any], committed: list[str], scope_manifest: dict[str, Any]) -> list[str]:
+    """Item IDs that a staged JSON report names as handled but that were never committed on screen.
+
+    Only IDs of the same family as a committed or in-scope item count, so supplier or product codes that a
+    report legitimately mentions are ignored.
+    """
+    in_scope = {str(k) for k, v in scope_manifest.items() if isinstance(v, dict) and v.get("in_scope") is True}
+    known = [i for i in (*committed, *in_scope) if _ITEM_ID_RE.fullmatch(i)]
+    families = {re.match(r"[A-Z]+", i).group(0) for i in known}  # type: ignore[union-attr]
+    if not families:
+        return []
+    named: set[str] = set()
+    for info in staged_files:
+        if isinstance(info, dict) and str(info.get("rel") or "").lower().endswith(".json"):
+            named.update(_ITEM_ID_RE.findall(str(info.get("preview") or "")))
+    return sorted(
+        i for i in named if re.match(r"[A-Z]+", i).group(0) in families and i not in set(committed)  # type: ignore[union-attr]
+    )
+
+
 _SANITY_SENTINELS = frozenset(
     {
         "N/A",
@@ -276,8 +332,8 @@ async def _detect_sanity_warnings(staged_info: dict[str, Any], env: BaseEnvironm
 
     extracted_bytes = 0
     try:
-        res = await env.exec(
-            "python3 -c \"import json, pathlib; d = pathlib.Path('/tmp/work/extracted'); "
+        res = await exec_safe(
+            env, "python3 -c \"import json, pathlib; d = pathlib.Path('/tmp/work/extracted'); "
             "fs = [p for p in d.rglob('*') if p.is_file()] if d.is_dir() else []; "
             "print(json.dumps({'files': len(fs), 'bytes': sum(p.stat().st_size for p in fs)}))\"",
             timeout_sec=10,
@@ -306,7 +362,7 @@ async def _detect_sanity_warnings(staged_info: dict[str, Any], env: BaseEnvironm
             raw_json = preview
         elif finfo.get("path") and int(finfo.get("size") or 0) <= 200_000:
             try:
-                r_file = await env.exec(f"head -c 200000 {shlex.quote(str(finfo['path']))}", timeout_sec=10)
+                r_file = await exec_safe(env, f"head -c 200000 {shlex.quote(str(finfo['path']))}", timeout_sec=10)
                 if r_file.return_code == 0 and (r_file.stdout or "").strip():
                     raw_json = r_file.stdout
             except Exception:
@@ -342,8 +398,8 @@ async def hash_staged_dir(
 ) -> dict[str, str]:
     """Return `{rel_path: sha256}` for all files currently under `staged_dir`."""
     try:
-        res = await env.exec(
-            f"python3 /tmp/work/extract.py staged-inspect --dir {shlex.quote(staged_dir)}",
+        res = await exec_safe(
+            env, f"python3 /tmp/work/extract.py staged-inspect --dir {shlex.quote(staged_dir)}",
             timeout_sec=20,
         )
         data = extract_last_json_object(res.stdout or "")
@@ -364,7 +420,7 @@ async def hash_staged_dir(
         "print(json.dumps(out, ensure_ascii=False))"
     )
     try:
-        res2 = await env.exec(f"python3 -c {shlex.quote(py_hash)}", timeout_sec=15)
+        res2 = await exec_safe(env, f"python3 -c {shlex.quote(py_hash)}", timeout_sec=15)
         parsed = extract_last_json_object(res2.stdout or "")
         if isinstance(parsed, dict):
             return {str(k): str(v) for k, v in parsed.items() if k and v}
@@ -386,7 +442,7 @@ class PreCommitGate:
         """Fail-closed E3 input integrity check against /tmp/work/.input_hashes.json."""
         flag = " --fast" if fast else ""
         try:
-            res = await env.exec(f"python3 /tmp/work/audit.py --inputs-only{flag}", timeout_sec=25)
+            res = await exec_safe(env, f"python3 /tmp/work/audit.py --inputs-only{flag}", timeout_sec=25)
         except Exception as exc:
             return GateVerdict(
                 verdict="REJECT",
@@ -417,7 +473,7 @@ class PreCommitGate:
     async def _inspect_staged_deliverables(self, env: BaseEnvironment) -> tuple[dict[str, Any], str | None]:
         """Recursively inspect /tmp/work/staged_output/** via extract.py staged-inspect (fail-closed)."""
         try:
-            res = await env.exec("python3 /tmp/work/extract.py staged-inspect --dir /tmp/work/staged_output", timeout_sec=25)
+            res = await exec_safe(env, "python3 /tmp/work/extract.py staged-inspect --dir /tmp/work/staged_output", timeout_sec=25)
             raw = (res.stdout or "").strip()
             if not raw:
                 return {}, "staged-inspect returned empty stdout"
@@ -446,7 +502,7 @@ class PreCommitGate:
             "print(json.dumps({'issues': issues}, ensure_ascii=False))"
         )
         try:
-            res = await env.exec(f"python3 -c {shlex.quote(py_chk)}", timeout_sec=45)
+            res = await exec_safe(env, f"python3 -c {shlex.quote(py_chk)}", timeout_sec=45)
             data = extract_last_json_object(res.stdout or "")
             if isinstance(data, dict) and isinstance(data.get("issues"), list):
                 return [str(x) for x in data["issues"] if x]
@@ -458,8 +514,8 @@ class PreCommitGate:
         if not path:
             return ""
         try:
-            res = await env.exec(
-                f"test -f {shlex.quote(path)} && head -c {int(max_bytes)} {shlex.quote(path)} || true",
+            res = await exec_safe(
+                env, f"test -f {shlex.quote(path)} && head -c {int(max_bytes)} {shlex.quote(path)} || true",
                 timeout_sec=10,
             )
             return (res.stdout or "").strip()
@@ -482,6 +538,8 @@ class PreCommitGate:
         correction_trace: list[dict[str, Any]] | None = None,
         parent_step_id: int | None = None,
         parent_tool_call_id: str | None = None,
+        recheck_output: str = "",
+        unseen_values: list[str] | None = None,
     ) -> tuple[GateVerdict, str]:
         """Run Layer A deterministic verification + Layer B `v-pro` (`medium`) independent policy audit."""
         self.last_staged_hashes = {}
@@ -651,8 +709,33 @@ class PreCommitGate:
                     ),
                     "symbolic-gui-completeness",
                 )
+            can_still_act = self.governor is None or self.governor.remaining_sec() >= _GUI_REJECT_MIN_SEC
+            if not committed_item_ids and not instruction_is_read_only(instruction):
+                if can_still_act:
+                    return (
+                        GateVerdict(
+                            verdict="REJECT",
+                            failure_layer="SCOPE_VIOLATION",
+                            defect="No action has been committed on screen, so nothing in the application has changed.",
+                            fix_hint="Commit each in-scope item with `gui_act_commit` until it returns ok=true, then resubmit.",
+                        ),
+                        "symbolic-gui-no-commits",
+                    )
+                return GateVerdict(verdict="APPROVE", failure_layer="NONE"), "symbolic-gui-unconfirmed"
+            unbacked = unbacked_item_ids(list(staged_info.get("files") or []), committed_item_ids, scope_manifest)
+            if unbacked and can_still_act:
+                return (
+                    GateVerdict(
+                        verdict="REJECT",
+                        failure_layer="SCOPE_VIOLATION",
+                        defect=f"The report lists items that were never committed on screen: {unbacked[:12]}",
+                        fix_hint="Commit those items with `gui_act_commit`, or remove them from the report.",
+                    ),
+                    "symbolic-gui-unbacked-report",
+                )
             if not require_critic and not ext_muts:
-                return GateVerdict(verdict="APPROVE", failure_layer="NONE"), "symbolic-gui-verified"
+                cid = "symbolic-gui-unconfirmed" if unbacked else "symbolic-gui-verified"
+                return GateVerdict(verdict="APPROVE", failure_layer="NONE"), cid
 
         # Fast-approve ONLY when require_critic is False AND task has no HTTP/external mutations.
         is_mutating_biz = is_biz_http or bool(ext_muts) or bool(commit_script)
@@ -693,7 +776,8 @@ class PreCommitGate:
             "3. SANITY WARNINGS: For every entry in `sanity_warnings`, verify whether zero/null/empty/placeholder is genuinely required by policy or a bug.\n"
             "4. FORMAT & SCHEMA: Check exact output paths, JSON keys/types (plain int vs string), CSV headers/UTF-8, sorting, and exact field formats.\n"
             "5. MUTATIONS & SCOPE: For state-mutating tasks, verify every required portal update / email reply (`to`, `in_reply_to`, exact required labels) "
-            "is explicitly present ONCE in `external_mutations` or `commit_script`, and ZERO out-of-scope records are touched.\n"
+            "is explicitly present ONCE in `external_mutations` or `commit_script`, and ZERO out-of-scope records are touched. `external_mutations` is exactly what will be sent: if any value in it differs from the source data or from what `solver_code` computes, REJECT, even when the solver is right. If `action_plan.already_sent` is present, those changes are done: judge only whether the further ones are correct, needed and not repeats. Treat every entry of `values_not_found_in_data` as invented unless the payload shows how it was derived.\n"
+            "`source_records`, if present, is the raw text of the records being changed. Check every amount, decision and missing-document claim in the plan against it, line by line: what `solver_output` prints is only the solver's reading and may be wrong.\n"
             "6. MANDATORY 2-RECORD COUNTERFACTUAL TRACE: Before deciding, pick 2 concrete edge-case records from `solver_output` "
             "(e.g. closing-day/period boundary, addendum override, highest/lowest threshold, or out-of-scope decoy) and hand-trace "
             "each one line-by-line against `policy_docs` and `solver_code`. If `correction_trace` is present, verify every prior defect "
@@ -713,12 +797,20 @@ class PreCommitGate:
             "is_gui": is_gui,
             "committed_item_ids": committed_item_ids,
             "action_plan": action_plan,
-            "solver_output": (solver_output or "")[:8_000],
-            "solver_code": solver_code[:16_000],
+            "solver_output": _shown(solver_output or "", 8_000),
+            "solver_code": _shown(solver_code, 15_800),
             "staged_deliverables": staged_info.get("files", []),
             "staged_issues": staged_issues[:20],
             "policy_docs": policy_docs,
         }
+        records = await source_records(env, ext_muts, input_dirs)
+        if records:
+            user_payload["source_records"] = records
+        if unseen_values:
+            user_payload["values_not_found_in_data"] = unseen_values[:20]
+        if recheck_output:
+            user_payload["independent_recheck"] = recheck_output
+            critic_system += _RECHECK_RULE + (_RECHECK_FIRST if not correction_trace else _RECHECK_AGAIN)
         if correction_trace:
             user_payload["correction_trace"] = list(correction_trace)[-5:]
         if commit_script_code:
@@ -736,7 +828,7 @@ class PreCommitGate:
                 "confirm whether the task is strictly read-only or missing required mutations."
             )
 
-        rem_sec = self.governor.remaining_sec()
+        rem_sec = self.governor.remaining_sec() if self.governor is not None else 600.0
         has_sentinel_warn = any("(sentinel/placeholder)" in w for w in sanity_warnings)
         is_file_only_plan = (not ext_muts) and (not commit_script)
         if not staged_issues and not has_sentinel_warn and (
@@ -749,24 +841,24 @@ class PreCommitGate:
                     defect="",
                     fix_hint="",
                 ),
-                "symbolic-finalize-fastpath",
+                "symbolic-unreviewed-out-of-time",
             )
 
-        if rem_sec < 55.0:
-            critic_tier = "v-swift"
-            gate_effort: str | None = None
+        critic_tier = "v-pro"
+        if rem_sec < _FULL_REVIEW_MIN_SEC:
+            gate_effort: str | None = None  # quick pass without reasoning
             gate_max_tok = 2048
         else:
-            critic_tier = "v-pro"
             gate_effort = "medium"
             gate_max_tok = 8192
         try:
+            messages = [
+                {"role": "system", "content": critic_system},
+                {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False, indent=2)},
+            ]
             res = await self.dispatcher.complete(
                 tier=critic_tier,
-                messages=[
-                    {"role": "system", "content": critic_system},
-                    {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False, indent=2)},
-                ],
+                messages=messages,
                 reasoning_effort=gate_effort,
                 max_tokens=gate_max_tok,
                 response_format={"type": "json_object"},
@@ -774,7 +866,12 @@ class PreCommitGate:
                 parent_step_id=parent_step_id,
                 parent_tool_call_id=parent_tool_call_id,
             )
-            return _parse_verdict(res.content), res.response_id
+            verdict = _parse_verdict(res.content)
+            if verdict.verdict == "REJECT":
+                invented = numbers_not_shown(f"{verdict.defect} {verdict.fix_hint}", messages[1]["content"])
+                if invented and (self.governor is None or self.governor.remaining_sec() >= _REASK_MIN_SEC):
+                    return await self._reask(messages, res, verdict, invented, parent_step_id, parent_tool_call_id)
+            return verdict, res.response_id
         except Exception as exc:
             err_s = str(exc).lower()
             if "ai guard" in err_s or "unsafe content" in err_s or "copyright" in err_s:
@@ -788,7 +885,8 @@ class PreCommitGate:
             ) or ("429" in err_s) or ("timed out" in err_s)
             if (
                 is_late_transient
-                and self.governor.remaining_sec() < 35.0
+                and self.governor is not None
+                and self.governor.remaining_sec() < 60.0
                 and not staged_issues
                 and not has_sentinel_warn
             ):
@@ -797,6 +895,37 @@ class PreCommitGate:
                     "symbolic-late-429-fallback",
                 )
             raise
+
+    async def _reask(
+        self,
+        messages: list[dict[str, Any]],
+        first: Any,
+        verdict: GateVerdict,
+        invented: list[str],
+        parent_step_id: int | None,
+        parent_tool_call_id: str | None,
+    ) -> tuple[GateVerdict, str]:
+        """A rejection resting on numbers the reviewer was never shown is asked for once more; on any error it stands."""
+        question = (
+            f"Your defect quotes numbers that occur nowhere in the material you were given: {', '.join(invented[:8])}. "
+            "Look up the source value of each, or show the calculation that gives it. If the defect depends on a number you cannot "
+            "trace, drop it. Then judge the plan again and return the same strict JSON: REJECT only for a defect you can prove from the "
+            "material, otherwise APPROVE."
+        )
+        try:
+            res = await self.dispatcher.complete(
+                tier="v-pro",
+                messages=[*messages, {"role": "assistant", "content": first.content}, {"role": "user", "content": question}],
+                reasoning_effort="low",
+                max_tokens=4096,
+                response_format={"type": "json_object"},
+                log_subcall_stage="gate_batch_critic_reask",
+                parent_step_id=parent_step_id,
+                parent_tool_call_id=parent_tool_call_id,
+            )
+            return _parse_verdict(res.content), res.response_id
+        except Exception:
+            return verdict, first.response_id
 
     async def verify_gui_action(
         self,
@@ -816,13 +945,17 @@ class PreCommitGate:
             return intact_err, "symbolic-input-intact"
 
         item_id = str(gui_intent.get("item_id", "")).strip()
-        if item_id and (state.get("items_status") or {}).get(item_id) == "COMMITTED":
+        if (
+            item_id
+            and not gui_intent.get("recommit")
+            and (state.get("items_status") or {}).get(item_id) == "COMMITTED"
+        ):
             return (
                 GateVerdict(
                     verdict="REJECT",
                     failure_layer="SCOPE_VIOLATION",
                     defect=f"Item {item_id!r} was already committed; refusing duplicate action.",
-                    fix_hint="Skip already-committed item and proceed to remaining pending items.",
+                    fix_hint="Go on to the remaining items. To save a corrected form again, pass recommit=true.",
                 ),
                 "symbolic-duplicate-commit",
             )
@@ -873,9 +1006,9 @@ class PreCommitGate:
             content_parts.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{context_b64}"}})
         content_parts.append({"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)})
 
-        # Fast-path crosshair check on `v-swift` (~2.5s) ONLY when `item_id` is already pre-planned in
+        # Fast crosshair check without reasoning ONLY when `item_id` is already pre-planned in
         # `gui_scope_manifest` with `in_scope=True` and a non-empty decision by `v-pro`.
-        # Any REJECT, malformed JSON, or error escalates immediately to `v-pro` (`medium`).
+        # Any REJECT, malformed JSON, or error escalates to a reasoning pass.
         scope_map = state.get("gui_scope_manifest") or {}
         manifest_entry = scope_map.get(item_id) if (item_id and isinstance(scope_map, dict)) else None
         pre_planned = bool(
@@ -887,8 +1020,8 @@ class PreCommitGate:
         gui_effort = "low" if gui_rem < 45.0 else "medium"
         if pre_planned:
             try:
-                res_sw = await self.dispatcher.complete(
-                    tier="v-swift",
+                res_fast = await self.dispatcher.complete(
+                    tier="v-pro",
                     messages=[
                         {"role": "system", "content": critic_system},
                         {"role": "user", "content": content_parts},
@@ -896,15 +1029,26 @@ class PreCommitGate:
                     reasoning_effort=None,
                     max_tokens=1024,
                     response_format={"type": "json_object"},
-                    log_subcall_stage="gate_gui_critic_swift",
+                    timeout=_GUI_CRITIC_MAX_SEC,
+                    log_subcall_stage="gate_gui_critic_fast",
                     parent_step_id=parent_step_id,
                     parent_tool_call_id=parent_tool_call_id,
                 )
-                v_sw = _parse_verdict(res_sw.content)
-                if v_sw.verdict == "APPROVE":
-                    return v_sw, res_sw.response_id
+                v_fast = _parse_verdict(res_fast.content)
+                if v_fast.verdict == "APPROVE":
+                    return v_fast, res_fast.response_id
             except Exception:
                 pass
+        if self.governor is not None and self.governor.remaining_sec() < _GUI_CRITIC_MIN_SEC:
+            return (
+                GateVerdict(
+                    verdict="REJECT",
+                    failure_layer="FORMAT",
+                    defect="No time left to check this click.",
+                    fix_hint="Write the report with only the items already committed and call `finish_task`.",
+                ),
+                "budget-gui-critic-time",
+            )
         try:
             res = await self.dispatcher.complete(
                 tier="v-pro",
@@ -915,6 +1059,7 @@ class PreCommitGate:
                 reasoning_effort=gui_effort,
                 max_tokens=2048 if gui_effort == "low" else 4096,
                 response_format={"type": "json_object"},
+                timeout=_GUI_CRITIC_MAX_SEC,
                 log_subcall_stage="gate_gui_critic",
                 parent_step_id=parent_step_id,
                 parent_tool_call_id=parent_tool_call_id,

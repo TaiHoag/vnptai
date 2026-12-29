@@ -7,6 +7,7 @@ import argparse
 import base64
 import csv
 import gzip
+import hashlib
 import json
 import shutil
 import struct
@@ -600,7 +601,13 @@ def cmd_pdf_pages(args: argparse.Namespace) -> None:
     if page_count is not None:
         last_p = min(last_p, page_count)
 
-    prefix = out_dir / f"{path.stem}_p"
+    if page_count is not None and first_p > page_count:
+        print(json.dumps({"ok": False, "error": f"{path} has only {page_count} page(s)", "page_count": page_count, "pages": []}))
+        return
+
+    # One name per file and resolution: two folders may hold files with the same name.
+    file_tag = hashlib.sha256(str(path.resolve()).encode("utf-8", errors="replace")).hexdigest()[:8]
+    prefix = out_dir / f"{path.stem}_{file_tag}_r{int(args.dpi)}_p"
     pages_out: list[dict[str, Any]] = []
     if not shutil.which("pdftoppm"):
         print(json.dumps({"ok": False, "error": "pdftoppm not available"}))
@@ -616,12 +623,14 @@ def cmd_pdf_pages(args: argparse.Namespace) -> None:
             timeout=45,
             stderr=subprocess.DEVNULL,
         )
-        created = sorted(out_dir.glob(f"{path.stem}_p-*.png"))
+        created = sorted(fp for fp in out_dir.iterdir() if fp.name.startswith(f"{prefix.name}-") and fp.suffix == ".png")
         for fp in created:
-            w, h = _png_dimensions(fp)
             pnum = fp.stem.rsplit("-", 1)[-1]
+            if not pnum.isdigit() or not first_p <= int(pnum) <= last_p:
+                continue  # rendered by an earlier call
+            w, h = _png_dimensions(fp)
             pages_out.append({
-                "page": int(pnum) if pnum.isdigit() else pnum,
+                "page": int(pnum),
                 "path": str(fp),
                 "width": w,
                 "height": h,

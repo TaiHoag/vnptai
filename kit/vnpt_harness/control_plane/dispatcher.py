@@ -8,226 +8,21 @@ import os
 import random
 import time
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - non-POSIX fallback
-    fcntl = None  # type: ignore[assignment]
-
+import httpx
 import openai
 from harbor.models.agent.context import AgentContext
 
 from .budget import BudgetAndTimeGovernor
+from .memory import estimate_prompt_tokens
+from .rate_limiter import RateLimiter, detect_profile, estimate_request_tokens, get_limiter
 
 VALID_PRO_EFFORTS = (None, "low", "medium", "xhigh")
 
-# Process-wide gentle concurrency semaphores + cross-process file-locked AIMD pacer.
-# VNPT AI gateway RPM limits (idg_00000429) are enforced across the team API key across ALL tiers
-# and ALL concurrent worker processes, so coordinating inter-launch spacing via a shared lock file
-# prevents 429 storms without wasting sleep time while holding the lock.
-_TIER_SEMAPHORES: dict[tuple[int, str], asyncio.Semaphore] = {}
-_GLOBAL_PACER_LOCKS: dict[int, asyncio.Lock] = {}
-_INPROC_PACER_STATE: dict[str, float | int] = {
-    "last_launch": 0.0,
-    "cooldown_until": 0.0,
-    "gap_sec": 0.8,
-    "clean_streak": 0,
-}
-_PACER_DEFAULT_GAP_SEC = 0.8
-_PACER_MIN_GAP_SEC = 0.5
-_PACER_MAX_GAP_SEC = 2.5
-_PACER_CLEAN_STEP = 0.25
-_PACER_CLEAN_STREAK_TARGET = 5
-_PACER_MULT_BACKOFF = 1.25
-_PACER_MAX_WAIT_SEC = 10.0
-
-
-def _compute_429_wait_sec(
-    attempt: int,
-    retry_after: float,
-    remaining_sec: float,
-    now_epoch: float | None = None,
-) -> tuple[float, float]:
-    """Compute clock-minute-aligned backoff for VNPT gateway idg_00000429 limits."""
-    now_val = time.time() if now_epoch is None else float(now_epoch)
-    secs_to_next_min = 60.0 - (now_val % 60.0)
-    if retry_after > 0.0:
-        raw = retry_after
-    elif secs_to_next_min <= 14.0:
-        raw = secs_to_next_min + random.uniform(0.5, 2.0)
-    elif attempt == 1:
-        raw = random.uniform(3.0, 5.0)
-    else:
-        raw = min(38.0, secs_to_next_min + random.uniform(0.6, 2.2))
-    wait_s = min(raw, max(1.0, remaining_sec - 10.0))
-    return max(1.0, wait_s), secs_to_next_min
-
-_TIER_CONCURRENCY_LIMITS = {
-    "v-pro": 4,
-    "v-swift": 4,
-    "v-flash": 4,
-}
-
-
-def _pacer_state_path() -> Path:
-    return Path(os.environ.get("VNPT_PACER_STATE_FILE", "/tmp/vnpt_ai_rpm_pacer.json"))
-
-
-def _default_pacer_state() -> dict[str, float | int]:
-    return {
-        "last_launch": 0.0,
-        "cooldown_until": 0.0,
-        "gap_sec": _PACER_DEFAULT_GAP_SEC,
-        "clean_streak": 0,
-    }
-
-
-def _with_pacer_file_lock(mutator) -> Any:
-    """Read-modify-write the shared AIMD pacer JSON under fcntl.flock (POSIX)."""
-    state_path = _pacer_state_path()
-    lock_path = Path(f"{state_path}.lock")
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+", encoding="utf-8") as lf:
-        if fcntl is not None:
-            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
-        try:
-            state = _default_pacer_state()
-            if state_path.is_file():
-                try:
-                    loaded = json.loads(state_path.read_text(encoding="utf-8"))
-                    if isinstance(loaded, dict):
-                        state["last_launch"] = float(loaded.get("last_launch", 0.0) or 0.0)
-                        state["cooldown_until"] = float(loaded.get("cooldown_until", 0.0) or 0.0)
-                        raw_gap = float(loaded.get("gap_sec", _PACER_DEFAULT_GAP_SEC) or _PACER_DEFAULT_GAP_SEC)
-                        state["gap_sec"] = max(_PACER_MIN_GAP_SEC, min(_PACER_MAX_GAP_SEC, raw_gap))
-                        state["clean_streak"] = int(loaded.get("clean_streak", 0) or 0)
-                except Exception:
-                    state = _default_pacer_state()
-            result, updated = mutator(state)
-            tmp_path = Path(f"{state_path}.{os.getpid()}.tmp")
-            tmp_path.write_text(json.dumps(updated), encoding="utf-8")
-            os.replace(tmp_path, state_path)
-            return result
-        finally:
-            if fcntl is not None:
-                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
-
-
-def _reserve_launch_slot_sync() -> float:
-    def _mut(state: dict[str, float | int]) -> tuple[float, dict[str, float | int]]:
-        now = time.time()
-        last_launch = float(state.get("last_launch", 0.0))
-        cooldown_until = float(state.get("cooldown_until", 0.0))
-        gap_sec = float(state.get("gap_sec", _PACER_DEFAULT_GAP_SEC))
-        next_slot = last_launch + gap_sec if last_launch > 0.0 else now
-        target = max(now, cooldown_until, next_slot)
-        wait = min(_PACER_MAX_WAIT_SEC, max(0.0, target - now))
-        reserved = now + wait
-        state["last_launch"] = max(now, target) if wait < _PACER_MAX_WAIT_SEC else reserved
-        return wait, state
-
-    return float(_with_pacer_file_lock(_mut))
-
-
-def _record_cooldown_sync(wait_s: float) -> float:
-    def _mut(state: dict[str, float | int]) -> tuple[float, dict[str, float | int]]:
-        now = time.time()
-        capped_wait = max(0.0, min(float(wait_s), _PACER_MAX_WAIT_SEC))
-        state["cooldown_until"] = max(float(state.get("cooldown_until", 0.0)), now + capped_wait)
-        cur_gap = float(state.get("gap_sec", _PACER_DEFAULT_GAP_SEC))
-        new_gap = min(_PACER_MAX_GAP_SEC, max(_PACER_DEFAULT_GAP_SEC, cur_gap) * _PACER_MULT_BACKOFF)
-        state["gap_sec"] = round(new_gap, 3)
-        state["clean_streak"] = 0
-        return new_gap, state
-
-    return float(_with_pacer_file_lock(_mut))
-
-
-def _record_clean_call_sync() -> float:
-    def _mut(state: dict[str, float | int]) -> tuple[float, dict[str, float | int]]:
-        streak = int(state.get("clean_streak", 0)) + 1
-        cur_gap = float(state.get("gap_sec", _PACER_DEFAULT_GAP_SEC))
-        if streak >= _PACER_CLEAN_STREAK_TARGET:
-            cur_gap = max(_PACER_MIN_GAP_SEC, round(cur_gap - _PACER_CLEAN_STEP, 3))
-            streak = 0
-        state["gap_sec"] = cur_gap
-        state["clean_streak"] = streak
-        return cur_gap, state
-
-    return float(_with_pacer_file_lock(_mut))
-
-
-def _get_tier_semaphore(tier: str) -> asyncio.Semaphore:
-    loop_id = id(asyncio.get_running_loop())
-    key = (loop_id, tier)
-    sem = _TIER_SEMAPHORES.get(key)
-    if sem is None:
-        sem = asyncio.Semaphore(_TIER_CONCURRENCY_LIMITS.get(tier, 4))
-        _TIER_SEMAPHORES[key] = sem
-    return sem
-
-
-async def _pace_tier_launch(tier: str) -> None:
-    """Reserve a staggered launch slot under cross-process lock, then sleep OUTSIDE the lock."""
-    _ = tier
-    if fcntl is not None:
-        try:
-            wait = await asyncio.to_thread(_reserve_launch_slot_sync)
-        except Exception:
-            wait = 0.0
-        if wait > 0.01:
-            await asyncio.sleep(min(wait, _PACER_MAX_WAIT_SEC))
-        return
-
-    loop_id = id(asyncio.get_running_loop())
-    lock = _GLOBAL_PACER_LOCKS.get(loop_id)
-    if lock is None:
-        lock = asyncio.Lock()
-        _GLOBAL_PACER_LOCKS[loop_id] = lock
-    async with lock:
-        now = time.time()
-        last_launch = float(_INPROC_PACER_STATE["last_launch"])
-        cooldown_until = float(_INPROC_PACER_STATE["cooldown_until"])
-        gap_sec = float(_INPROC_PACER_STATE["gap_sec"])
-        next_slot = last_launch + gap_sec if last_launch > 0.0 else now
-        target = max(now, cooldown_until, next_slot)
-        wait = min(_PACER_MAX_WAIT_SEC, max(0.0, target - now))
-        _INPROC_PACER_STATE["last_launch"] = now + wait
-    if wait > 0.01:
-        await asyncio.sleep(wait)
-
-
-def _record_tier_cooldown(tier: str, wait_s: float) -> None:
-    _ = tier
-    if fcntl is not None:
-        try:
-            _record_cooldown_sync(wait_s)
-            return
-        except Exception:
-            pass
-    now = time.time()
-    capped = max(0.0, min(float(wait_s), _PACER_MAX_WAIT_SEC))
-    _INPROC_PACER_STATE["cooldown_until"] = max(float(_INPROC_PACER_STATE["cooldown_until"]), now + capped)
-    cur_gap = float(_INPROC_PACER_STATE["gap_sec"])
-    _INPROC_PACER_STATE["gap_sec"] = min(_PACER_MAX_GAP_SEC, max(_PACER_DEFAULT_GAP_SEC, cur_gap) * _PACER_MULT_BACKOFF)
-    _INPROC_PACER_STATE["clean_streak"] = 0
-
-
-async def _record_clean_call() -> None:
-    if fcntl is not None:
-        try:
-            await asyncio.to_thread(_record_clean_call_sync)
-            return
-        except Exception:
-            pass
-    streak = int(_INPROC_PACER_STATE["clean_streak"]) + 1
-    if streak >= _PACER_CLEAN_STREAK_TARGET:
-        cur_gap = float(_INPROC_PACER_STATE["gap_sec"])
-        _INPROC_PACER_STATE["gap_sec"] = max(_PACER_MIN_GAP_SEC, round(cur_gap - _PACER_CLEAN_STEP, 3))
-        streak = 0
-    _INPROC_PACER_STATE["clean_streak"] = streak
+# Stop retrying this long before the trial's hard cutoff, so staged work can still be saved.
+_DEADLINE_RESERVE_SEC = 15.0
+_MAX_SERVER_ERROR_ATTEMPTS = 6
 
 
 _CONTEXT_OVERFLOW_MARKERS = (
@@ -311,6 +106,28 @@ def _extract_error_message(exc: Exception) -> str:
             return str(err.get("message") or err)
         return str(body)
     return str(exc)
+
+
+def _server_backoff_sec(attempt: int) -> float:
+    return min(15.0, 1.5 * 2 ** max(0, attempt - 1)) + random.uniform(0.0, 1.0)
+
+
+def _retry_after_sec(exc: Exception) -> float:
+    headers = getattr(getattr(exc, "response", None), "headers", None) or {}
+    try:
+        return max(0.0, float(headers.get("retry-after") or 0.0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _local_rate_limit_error(base_url: str) -> openai.RateLimitError:
+    """Same type as a gateway 429, raised when no quota slot opens before the trial deadline."""
+    request = httpx.Request("POST", f"{base_url.rstrip('/')}/chat/completions")
+    exc = openai.RateLimitError(
+        "No quota slot available before the trial deadline", response=httpx.Response(429, request=request), body=None
+    )
+    exc.is_local = True  # type: ignore[attr-defined]
+    return exc
 
 
 def _is_pro_model(model_id: str) -> bool:
@@ -397,6 +214,7 @@ class ModelDispatcher:
         trajectory: Any | None = None,
         models_env: str | None = None,
         client: Any | None = None,
+        limiter: RateLimiter | None = None,
     ) -> None:
         if not str(base_url or "").strip():
             raise ValueError("ModelDispatcher requires a non-empty base_url.")
@@ -407,6 +225,9 @@ class ModelDispatcher:
         self.governor = governor
         self.context = context
         self.trajectory = trajectory
+        self.limiter = limiter or get_limiter(detect_profile())
+        # Unit tests use the reserved `.invalid` host and must not wait on real quotas.
+        self._limit_requests = limiter is not None or "example.invalid" not in str(base_url)
         self.models, self.tier_collapse_warning = _resolve_model_map(models_env, default_model_id)
         if self.trajectory is not None and hasattr(self.trajectory, "register_secret"):
             try:
@@ -534,9 +355,16 @@ class ModelDispatcher:
             except TypeError:
                 raw_timeout = float(self.governor.request_timeout_sec())
         # Never let a single API call hang past Harbor's hard trial wall-clock cutoff.
-        rem_cap = max(15.0, self.governor.remaining_sec() - 12.0)
+        rem_cap = max(10.0, self.governor.remaining_sec() - _DEADLINE_RESERVE_SEC)
         kwargs["timeout"] = min(raw_timeout, rem_cap)
         return kwargs, effective_reasoning, thinking_active
+
+    async def _create(self, kwargs: dict[str, Any]) -> Any:
+        """The client's timeout restarts with every byte received, so a slow answer needs a limit on the whole call too."""
+        try:
+            return await asyncio.wait_for(self._client.chat.completions.create(**kwargs), timeout=float(kwargs["timeout"]) + 2.0)
+        except asyncio.TimeoutError as exc:
+            raise openai.APITimeoutError(request=httpx.Request("POST", self.base_url)) from exc
 
     async def complete(
         self,
@@ -551,6 +379,7 @@ class ModelDispatcher:
         max_tokens: int = 4096,
         temperature: float | None = None,
         response_format: dict[str, Any] | None = None,
+        timeout: float | None = None,
         log_subcall_stage: str | None = None,
         parent_step_id: int | None = None,
         parent_tool_call_id: str | None = None,
@@ -565,17 +394,23 @@ class ModelDispatcher:
         sampling_fallback_used = False
         truncation_retries = 0
         infra_attempts = 0
-        max_infra_attempts = 3
         total_llm_ms = 0
         total_retry_sleep_ms = 0
 
-        async def _sleep_and_record(wait_s: float, reason: str, attempt: int, detail: str = "") -> None:
-            nonlocal total_retry_sleep_ms
+        def _seconds_left() -> float:
+            return self.governor.remaining_sec() - _DEADLINE_RESERVE_SEC
+
+        async def _wait_before_retry(wait_s: float, reason: str, detail: str, exc: Exception) -> None:
+            """Sleep and retry, or re-raise when the wait would not leave time for another call."""
+            nonlocal total_retry_sleep_ms, infra_attempts
+            infra_attempts += 1
+            if wait_s >= _seconds_left():
+                raise exc
             ms = int(round(max(0.0, wait_s) * 1000.0))
             total_retry_sleep_ms += ms
             self.governor.total_retry_sleep_ms += ms
             self.governor.retry_count += 1
-            self._log_system_retry(reason, attempt=attempt, sleep_ms=ms, detail=detail)
+            self._log_system_retry(reason, attempt=infra_attempts, sleep_ms=ms, detail=detail)
             await asyncio.sleep(wait_s)
 
         while True:
@@ -590,6 +425,7 @@ class ModelDispatcher:
                 max_tokens=cur_max_tokens,
                 temperature=cur_temperature,
                 response_format=response_format,
+                timeout=timeout,
             )
             sampling_params = {
                 "temperature": kwargs.get("temperature"),
@@ -598,20 +434,24 @@ class ModelDispatcher:
                 "thinking_active": thinking_active,
                 "reasoning_effort": eff_reasoning,
             }
-            sem = _get_tier_semaphore(tier)
+            reservation: str | None = None
             try:
-                async with sem:
-                    if (
-                        infra_attempts == 0
-                        and self._client is not None
-                        and not isinstance(self._client, type)
-                        and "example.invalid" not in self.base_url
-                    ):
-                        # Only pace initial real-network launches; retries already slept explicitly.
-                        await _pace_tier_launch(tier)
+                async with self.limiter.slot():
+                    if self._limit_requests:
+                        estimate = estimate_request_tokens(
+                            estimate_prompt_tokens(messages, tools=tools, max_tokens=0), int(kwargs["max_tokens"])
+                        )
+                        reservation, waited = await self.limiter.reserve(
+                            estimate, max_wait=max(0.0, _seconds_left()), tier=tier
+                        )
+                        self.governor.total_pacing_wait_ms += int(waited * 1000.0)
+                        if reservation is None:
+                            raise _local_rate_limit_error(self.base_url)
+                        kwargs["timeout"] = min(kwargs["timeout"], max(10.0, _seconds_left()))
                     t0 = time.monotonic()
-                    response = await self._client.chat.completions.create(**kwargs)
+                    response = await self._create(kwargs)
             except openai.BadRequestError as exc:
+                self.limiter.settle(reservation, 0)
                 msg = _extract_error_message(exc).lower()
                 if any(marker in msg for marker in _CONTEXT_OVERFLOW_MARKERS):
                     raise ContextOverflowError(_extract_error_message(exc)) from exc
@@ -623,6 +463,7 @@ class ModelDispatcher:
                     continue
                 raise
             except openai.InternalServerError as exc:
+                self.limiter.settle(reservation, 0)
                 msg = _extract_error_message(exc).lower()
                 if not sampling_fallback_used and ("temperature" in msg or "top_p" in msg):
                     sampling_fallback_used = True
@@ -630,70 +471,40 @@ class ModelDispatcher:
                     self.governor.retry_count += 1
                     self._log_system_retry("sampling_fallback_500", attempt=1, detail=msg)
                     continue
-                if any(marker in msg for marker in _PARAM_ERROR_MARKERS):
+                status = int(getattr(exc, "status_code", 500) or 500)
+                if status == 500 and any(marker in msg for marker in _PARAM_ERROR_MARKERS):
                     raise ValueError(f"Gateway 500 parameter error: {_extract_error_message(exc)}") from exc
-                infra_attempts += 1
-                if infra_attempts < 2 and self.governor.remaining_sec() > 20.0:
-                    await _sleep_and_record(random.uniform(1.0, 2.5), "http_500", infra_attempts, msg)
-                    continue
-                raise
+                final: Exception = ServiceUnavailableError(_extract_error_message(exc)) if status == 503 else exc
+                if infra_attempts + 1 >= _MAX_SERVER_ERROR_ATTEMPTS and status != 503:
+                    raise
+                await _wait_before_retry(_server_backoff_sec(infra_attempts + 1), f"http_{status}", msg, final)
+                continue
             except openai.RateLimitError as exc:
+                self.limiter.settle(reservation, 0)
+                if getattr(exc, "is_local", False):
+                    raise
                 msg = _extract_error_message(exc).lower()
                 if any(marker in msg for marker in _PERMANENT_QUOTA_MARKERS):
                     raise BudgetExceededError(_extract_error_message(exc)) from exc
-                infra_attempts += 1
-                if infra_attempts < 6 and self.governor.remaining_sec() > 12.0:
-                    retry_after = 0.0
-                    resp = getattr(exc, "response", None)
-                    hdrs = getattr(resp, "headers", None) if resp is not None else None
-                    if hdrs:
-                        raw_ra = hdrs.get("retry-after") or hdrs.get("Retry-After")
-                        if raw_ra:
-                            try:
-                                retry_after = min(30.0, max(1.0, float(raw_ra)))
-                            except ValueError:
-                                retry_after = 0.0
-                    wait_s, secs_to_next_min = _compute_429_wait_sec(
-                        infra_attempts, retry_after, self.governor.remaining_sec()
+                self.governor.rate_limit_errors += 1
+                wait_s = self.limiter.backoff_seconds(infra_attempts + 1, _retry_after_sec(exc))
+                if self._limit_requests:
+                    self.limiter.block(wait_s, tier=tier)
+                await _wait_before_retry(wait_s, "rate_limit_429", msg, exc)
+                continue
+            except openai.APIConnectionError as exc:  # includes APITimeoutError
+                self.limiter.settle(reservation, 0)
+                is_timeout = isinstance(exc, openai.APITimeoutError)
+                if is_timeout:
+                    # Do not repeat a request that already ran for its full timeout at the same effort.
+                    cur_reasoning_effort = {"xhigh": "medium", "medium": "low"}.get(
+                        cur_reasoning_effort or "", cur_reasoning_effort
                     )
-                    if "example.invalid" not in self.base_url:
-                        _record_tier_cooldown(tier, min(wait_s, max(1.0, secs_to_next_min + 0.5)))
-                    await _sleep_and_record(wait_s, "rate_limit_429", infra_attempts, msg)
-                    continue
-                raise
-            except openai.APITimeoutError as exc:
-                infra_attempts += 1
-                # If xhigh/medium timed out once, step down reasoning effort on retry so we don't repeat a 120s timeout.
-                if cur_reasoning_effort == "xhigh":
-                    cur_reasoning_effort = "medium"
-                elif cur_reasoning_effort == "medium" and infra_attempts >= 2:
-                    cur_reasoning_effort = "low"
-                if infra_attempts < max_infra_attempts and self.governor.remaining_sec() > 20.0:
-                    await _sleep_and_record(random.uniform(1.5, 3.0) * infra_attempts, "timeout", infra_attempts, str(exc))
-                    continue
-                raise openai.APIConnectionError(request=exc.request) from exc
-            except openai.APIConnectionError as exc:
-                infra_attempts += 1
-                if infra_attempts < max_infra_attempts and self.governor.remaining_sec() > 20.0:
-                    await _sleep_and_record(random.uniform(1.5, 3.0) * infra_attempts, "connection_error", infra_attempts, str(exc))
-                    continue
-                raise
-            except openai.APIStatusError as exc:
-                if getattr(exc, "status_code", None) == 503:
-                    infra_attempts += 1
-                    if infra_attempts < max_infra_attempts and self.governor.remaining_sec() > 20.0:
-                        await _sleep_and_record(
-                            random.uniform(2.0, 5.0) * infra_attempts,
-                            "http_503",
-                            infra_attempts,
-                            _extract_error_message(exc),
-                        )
-                        continue
-                    raise ServiceUnavailableError(_extract_error_message(exc)) from exc
-                raise
-
-            if "example.invalid" not in self.base_url:
-                await _record_clean_call()
+                final = openai.APIConnectionError(request=exc.request) if is_timeout else exc
+                await _wait_before_retry(
+                    _server_backoff_sec(infra_attempts + 1), "timeout" if is_timeout else "connection_error", str(exc), final
+                )
+                continue
 
             attempt_llm_ms = int(round((time.monotonic() - t0) * 1000.0))
             total_llm_ms += attempt_llm_ms
@@ -717,6 +528,7 @@ class ModelDispatcher:
                 if details is not None:
                     cached_tokens = int(getattr(details, "cached_tokens", 0) or 0)
 
+            self.limiter.settle(reservation, prompt_tokens + completion_tokens)
             self.governor.record_usage(model_used, prompt_tokens, completion_tokens, cached_tokens)
             if log_subcall_stage:
                 self.governor.record_stage_usage(log_subcall_stage, prompt_tokens, completion_tokens, cached_tokens)
